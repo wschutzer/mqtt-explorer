@@ -45,6 +45,21 @@ It is a single binary with no Python, no GTK, and no web runtime.
 | Color picker | `#rrggbb`, `r,g,b` or `{"r":..}` | the color in the chosen format |
 | Line chart | numbers | – (keeps N points, auto or fixed Y axis) |
 | Message log | any topic, wildcards allowed | – |
+| Clock | – | – (digital or analog, 12/24 h, seconds, date; local time or a fixed offset such as `+05:30`) |
+| Alarm banner | a value, or any field of the message | – (a red banner with a message while a rule such as `> 30`, `== ALARM` or `pf < 0.9` holds, optionally flashing; otherwise "All clear") |
+| Status dot | anything, e.g. a last-will topic | – (green while messages arrive, orange when silent for too long, red on `offline`; shows "last seen … ago") |
+| Badge | a value | – (a colored chip; colors by text or numeric range) |
+| Icon / shape | a value | – (circle, square, triangle, star, heart, drop, light bulb, arrow turned by the value in degrees, gear that turns while on, pie filled by the value) |
+| Circular progress | a number | – (a ring filled from min to max, with color ranges) |
+| Busy spinner | a value or a rule | – (spins while busy, then shows a tick and "Done") |
+| Image | PNG or JPEG, raw bytes or base64 (also `data:` URIs) | – |
+| QR code | any text (or fixed text) | – |
+| Data table | JSON: an array of objects or arrays, an object of objects, or a flat object | – (chosen columns and headers, stripes, row limit, click a header to sort) |
+| Timeline | events, JSON (`event`/`title`, `time`/`ts`, `detail`, `level`/`color`) or plain text | – |
+| Markdown text | optional; `{value}` in the text is the latest message | – |
+| Code editor | text or JSON (shown indented) | the edited text, with line numbers, JSON coloring and Format/Compact buttons |
+| Panel / heading | optional | – (a heading card with an icon and Markdown text) |
+| Divider | – | – (a line with a section title, drawn without a card) |
 
 Every widget has these settings:
 
@@ -71,7 +86,7 @@ The dashboard subscribes to widget topics automatically, in addition to your own
 
 **Editing a dashboard:** click **Edit layout**.
 
-* **Add widget** places a new widget in the first free cell.
+* **Add widget** places a new widget in the first free cell. The widgets are grouped into Controls, Meters, Indicators, Data and media, and Layout.
 * Drag a card to move it. Drag its bottom-right corner to resize it.
 * Use the ✏ ⧉ 🗑 buttons to edit, duplicate or delete a card. Double-clicking a card also edits it.
 * Set the number of columns and the row height in the toolbar.

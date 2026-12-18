@@ -11,6 +11,7 @@ use egui::{
 };
 use serde::{Deserialize, Serialize};
 
+mod display;
 mod inputs;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
@@ -50,10 +51,25 @@ pub enum Kind {
     Joystick,
     Date,
     Time,
+    Clock,
+    Alarm,
+    Status,
+    Badge,
+    Shape,
+    Image,
+    Qr,
+    Table,
+    Timeline,
+    Spinner,
+    Ring,
+    Divider,
+    Panel,
+    Markdown,
+    Code,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 27] = [
+    pub const ALL: [Kind; 42] = [
         Kind::Button,
         Kind::Switch,
         Kind::Checkbox,
@@ -81,7 +97,65 @@ impl Kind {
         Kind::Color,
         Kind::Chart,
         Kind::Log,
+        Kind::Clock,
+        Kind::Alarm,
+        Kind::Status,
+        Kind::Badge,
+        Kind::Shape,
+        Kind::Ring,
+        Kind::Spinner,
+        Kind::Image,
+        Kind::Qr,
+        Kind::Table,
+        Kind::Timeline,
+        Kind::Markdown,
+        Kind::Code,
+        Kind::Panel,
+        Kind::Divider,
     ];
+
+    /// Menu group.
+    pub fn group(self) -> &'static str {
+        match self {
+            Kind::Button
+            | Kind::Switch
+            | Kind::Checkbox
+            | Kind::Slider
+            | Kind::Knob
+            | Kind::ArcSlider
+            | Kind::Range
+            | Kind::Stepper
+            | Kind::Joystick
+            | Kind::Date
+            | Kind::Time
+            | Kind::TextInput
+            | Kind::Combo
+            | Kind::Radio
+            | Kind::Color
+            | Kind::Code => "Controls",
+            Kind::Gauge
+            | Kind::Thermometer
+            | Kind::Meter
+            | Kind::Digital
+            | Kind::BarMeter
+            | Kind::Energy
+            | Kind::Light
+            | Kind::Progress
+            | Kind::Ring => "Meters",
+            Kind::Text | Kind::Led | Kind::Alarm | Kind::Status | Kind::Badge | Kind::Shape | Kind::Spinner | Kind::Clock => {
+                "Indicators"
+            }
+            Kind::Chart | Kind::Log | Kind::Table | Kind::Timeline | Kind::Image | Kind::Qr | Kind::Markdown => "Data and media",
+            Kind::Panel | Kind::Divider => "Layout",
+        }
+    }
+
+    pub const GROUPS: [&'static str; 5] = ["Controls", "Meters", "Indicators", "Data and media", "Layout"];
+
+    /// Drawn without the usual card and title.
+    pub fn frameless(self) -> bool {
+        matches!(self, Kind::Divider)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -112,6 +186,21 @@ impl Kind {
             Kind::Joystick => "Joystick",
             Kind::Date => "Date picker",
             Kind::Time => "Time picker",
+            Kind::Clock => "Clock",
+            Kind::Alarm => "Alarm banner",
+            Kind::Status => "Status dot (online / last seen)",
+            Kind::Badge => "Badge (colored chip)",
+            Kind::Shape => "Icon / shape",
+            Kind::Image => "Image (PNG/JPEG from MQTT)",
+            Kind::Qr => "QR code",
+            Kind::Table => "Data table (JSON)",
+            Kind::Timeline => "Timeline (events)",
+            Kind::Spinner => "Busy spinner",
+            Kind::Ring => "Circular progress",
+            Kind::Divider => "Divider",
+            Kind::Panel => "Panel / heading",
+            Kind::Markdown => "Markdown text",
+            Kind::Code => "Code editor (JSON)",
         }
     }
 
@@ -133,11 +222,12 @@ impl Kind {
                 | Kind::Joystick
                 | Kind::Date
                 | Kind::Time
+                | Kind::Code
         )
     }
 
     pub fn subscribes(self) -> bool {
-        !matches!(self, Kind::Button | Kind::TextInput | Kind::Joystick)
+        !matches!(self, Kind::Button | Kind::TextInput | Kind::Joystick | Kind::Clock | Kind::Divider)
     }
 
     fn default_size(self) -> (u32, u32) {
@@ -145,7 +235,11 @@ impl Kind {
             Kind::Chart | Kind::Log | Kind::Energy => (2, 2),
             Kind::Gauge | Kind::Thermometer | Kind::Meter => (1, 2),
             Kind::Radio | Kind::TextInput | Kind::Light | Kind::Range => (2, 1),
-            Kind::Joystick => (2, 2),
+            Kind::Joystick | Kind::Image | Kind::Markdown | Kind::Qr => (2, 2),
+            Kind::Clock | Kind::Alarm | Kind::Status | Kind::Panel | Kind::Divider => (2, 1),
+            Kind::Table | Kind::Code => (3, 2),
+            Kind::Timeline => (2, 3),
+            Kind::Ring => (1, 2),
             Kind::ArcSlider | Kind::Knob => (1, 2),
             _ => (1, 1),
         }
@@ -283,6 +377,30 @@ pub struct WidgetCfg {
     pub max_len: u32,
     /// Multi-choice: a list of radio buttons instead of segmented buttons.
     pub radio_list: bool,
+    /// Markdown, panel body, QR content without a topic, code editor start text.
+    pub text: String,
+    /// Clock.
+    pub analog: bool,
+    pub hour12: bool,
+    pub show_seconds: bool,
+    pub show_date: bool,
+    /// Empty = local time, else e.g. "+05:30" or "UTC-3".
+    pub tz_offset: String,
+    /// Alarm / spinner: when it is active, e.g. "> 30" or "pf < 0.9"; empty = truthy.
+    pub rule: String,
+    pub blink: bool,
+    /// Shown when the alarm is off / the spinner is idle.
+    pub ok_text: String,
+    /// Status dot: seconds without a message before it counts as silent (0 = never).
+    pub timeout_s: u32,
+    /// Icon / shape.
+    pub shape: String,
+    pub show_value: bool,
+    /// Table: `path=Header` lines; timeline: `title=path` lines.
+    pub columns: String,
+    pub header: bool,
+    pub striped: bool,
+    pub max_rows: u32,
     /// Thermometer (and future widgets): vintage look instead of the flat one.
     pub classic: bool,
     /// Classic thermometer: °F scale on the right (values are in °C).
@@ -377,6 +495,22 @@ impl Default for WidgetCfg {
             clear_button: false,
             max_len: 0,
             radio_list: false,
+            text: String::new(),
+            analog: false,
+            hour12: false,
+            show_seconds: true,
+            show_date: true,
+            tz_offset: String::new(),
+            rule: String::new(),
+            blink: false,
+            ok_text: String::new(),
+            timeout_s: 60,
+            shape: "circle".into(),
+            show_value: true,
+            columns: String::new(),
+            header: true,
+            striped: true,
+            max_rows: 0,
             classic: false,
             fahrenheit_scale: false,
             log_scale: false,
@@ -461,6 +595,41 @@ impl WidgetCfg {
                 c.decimals = 2;
                 c.pub_template = r#"{"x":{x},"y":{y}}"#.into();
             }
+            Kind::Clock => c.title = String::new(),
+            Kind::Alarm => {
+                c.title = "Alarm".into();
+                c.label = "Alarm: {value}".into();
+                c.ok_text = "All clear".into();
+                c.color = [0xd0, 0x32, 0x28];
+                c.blink = true;
+            }
+            Kind::Status => c.title = "Sensor".into(),
+            Kind::Badge => c.zones = "..0=blue\nok=green\nwarning=orange\nerror=red".into(),
+            Kind::Shape => c.zones = String::new(),
+            Kind::Spinner => {
+                c.title = "Backup".into();
+                c.label = "Working\u{2026}".into();
+                c.ok_text = "Done".into();
+            }
+            Kind::Ring => {
+                c.title = "Battery".into();
+                c.unit = "%".into();
+                c.decimals = 0;
+            }
+            Kind::Divider => {
+                c.title = "Section".into();
+                c.font_size = 16.0;
+            }
+            Kind::Panel => {
+                c.title = "Living room".into();
+                c.text = "Lights, heating and the TV".into();
+                c.font_size = 22.0;
+            }
+            Kind::Markdown => {
+                c.title = String::new();
+                c.text = "## Notes\n\nLast reading: **{value}**\n\n- one\n- two".into();
+            }
+            Kind::Code => c.title = "Configuration".into(),
             Kind::Date => c.title = "Date".into(),
             Kind::Time => c.title = "Alarm time".into(),
             Kind::Light => {
@@ -551,6 +720,15 @@ impl WidgetCfg {
             state.clone()
         } else {
             send.replace("{value}", state.trim())
+        }
+    }
+
+    /// Status dot: online / offline words as well as the on/off states.
+    fn state_of_status(&self, val: &str) -> Option<bool> {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "online" | "connected" | "up" | "alive" | "ready" => Some(true),
+            "offline" | "disconnected" | "down" | "dead" | "lost" => Some(false),
+            _ => self.state_of(val),
         }
     }
 
@@ -683,6 +861,23 @@ pub struct WState {
     joy: (f32, f32),
     joy_sent: Option<(f32, f32)>,
     joy_last: f64,
+    /// Whole last message (alarm / spinner rules with a path).
+    raw: Option<String>,
+    /// Image: decoded, waiting to be uploaded; the texture; a decode error.
+    image_new: Option<egui::ColorImage>,
+    image_tex: Option<egui::TextureHandle>,
+    image_err: Option<String>,
+    /// QR code: (content, dark modules, width).
+    qr: Option<(String, Vec<bool>, usize)>,
+    /// Table: header and rows; sort column and direction.
+    table: Option<(Vec<String>, Vec<Vec<String>>)>,
+    sort: Option<(usize, bool)>,
+    events: VecDeque<display::Event>,
+    md_cache: egui_commonmark::CommonMarkCache,
+    /// Code editor text, loaded, edited since.
+    code: String,
+    code_init: bool,
+    code_dirty: bool,
     /// Date / time pickers.
     date: Option<chrono::NaiveDate>,
     time: Option<(u32, u32)>,
@@ -727,7 +922,30 @@ pub struct WState {
 
 impl WState {
     pub fn on_message(&mut self, cfg: &WidgetCfg, topic: &str, payload: &[u8], ts: f64) {
+        if cfg.kind == Kind::Image {
+            let bytes = if cfg.json_path.trim().is_empty() {
+                payload.to_vec()
+            } else {
+                match json_extract(&String::from_utf8_lossy(payload), &cfg.json_path) {
+                    Some(v) => v.into_bytes(),
+                    None => return,
+                }
+            };
+            match display::decode_image(&bytes) {
+                Ok(img) => {
+                    self.image_new = Some(img);
+                    self.image_err = None;
+                }
+                Err(e) => self.image_err = Some(e),
+            }
+            self.value = Some(format!("{} bytes", payload.len()));
+            self.last_ts = ts;
+            return;
+        }
         let raw = String::from_utf8_lossy(payload);
+        if matches!(cfg.kind, Kind::Alarm | Kind::Spinner) {
+            self.raw = Some(raw.to_string());
+        }
         if cfg.kind == Kind::Energy && !cfg.power_json_path.trim().is_empty() {
             if let Some(p) = json_extract(&raw, &cfg.power_json_path).as_deref().and_then(parse_number) {
                 self.power_measured = Some((p, ts));
@@ -775,6 +993,25 @@ impl WState {
                 }
             }
             Kind::Switch | Kind::Checkbox => self.switch_on = cfg.state_of(&val).or(self.switch_on),
+            Kind::Table => self.table = display::table_from_json(&val, &cfg.columns, cfg.decimals),
+            Kind::Timeline => {
+                self.events.push_back(display::event_from(&raw, &val, &cfg.columns, ts));
+                while self.events.len() > keep {
+                    self.events.pop_front();
+                }
+            }
+            Kind::Code => {
+                if !self.code_dirty {
+                    // JSON is shown indented, ready to edit.
+                    self.code = match serde_json::from_str::<serde_json::Value>(&val) {
+                        Ok(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                            serde_json::to_string_pretty(&v).unwrap_or_else(|_| val.clone())
+                        }
+                        _ => val.clone(),
+                    };
+                    self.code_init = true;
+                }
+            }
             Kind::Range => {
                 if self.range_drag.is_none() {
                     let nums = inputs::numbers_in(&val);
@@ -1189,12 +1426,16 @@ fn toolbar(
         }
         if dui.edit_mode {
             ui.menu_button("\u{2795} Add widget", |ui| {
-                for k in Kind::ALL {
-                    if ui.button(k.label()).clicked() {
-                        dui.editor = Some(Editor::new_widget(k, *next_id, *current));
-                        *next_id += 1;
-                        ui.close();
-                    }
+                for g in Kind::GROUPS {
+                    ui.menu_button(g, |ui| {
+                        for k in Kind::ALL.into_iter().filter(|k| k.group() == g) {
+                            if ui.button(k.label()).clicked() {
+                                dui.editor = Some(Editor::new_widget(k, *next_id, *current));
+                                *next_id += 1;
+                                ui.close();
+                            }
+                        }
+                    });
                 }
             });
             let d = &mut dashboards[*current];
@@ -1358,7 +1599,9 @@ fn grid(
             let (c, r, ww, hh) = fit(w);
             let rect = cell(c, r, ww, hh);
             let dragging_this = dui.drag.as_ref().is_some_and(|d| d.id == w.id);
-            card(ui, rect, dragging_this);
+            if !w.kind.frameless() || dui.edit_mode {
+                card(ui, rect, dragging_this);
+            }
             let st = states.entry(w.id).or_default();
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -1515,6 +1758,15 @@ fn center_v(ui: &mut egui::Ui, h: f32) {
 /// The inside of a widget card.
 fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashAction>, now: f64) {
     let accent = st.disp_color.unwrap_or_else(|| cfg.accent());
+    if cfg.kind == Kind::Divider {
+        display::divider(ui, cfg, accent);
+        return;
+    }
+    if cfg.kind == Kind::Panel {
+        let outer = ui.max_rect().expand(8.0);
+        display::panel(ui, cfg, st, accent, outer);
+        return;
+    }
     if !cfg.title.is_empty() {
         ui.add(Label::new(RichText::new(&cfg.title).size(13.0).color(ui.visuals().weak_text_color())).truncate());
     }
@@ -1525,6 +1777,20 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
     ui.visuals_mut().selection.bg_fill = accent;
 
     match cfg.kind {
+        Kind::Clock => display::clock(ui, cfg, accent),
+        Kind::Alarm => display::alarm(ui, cfg, st, accent),
+        Kind::Status => display::status(ui, cfg, st, now),
+        Kind::Badge => display::badge(ui, cfg, st, accent),
+        Kind::Shape => display::shape(ui, cfg, st, accent),
+        Kind::Image => display::image_view(ui, cfg, st),
+        Kind::Qr => display::qr(ui, cfg, st),
+        Kind::Table => display::table(ui, cfg, st),
+        Kind::Timeline => display::timeline(ui, cfg, st, accent),
+        Kind::Spinner => display::spinner(ui, cfg, st, accent),
+        Kind::Ring => display::ring(ui, cfg, st, accent),
+        Kind::Markdown => display::markdown(ui, cfg, st),
+        Kind::Code => display::code(ui, cfg, st, out),
+        Kind::Divider | Kind::Panel => {}
         Kind::Knob => inputs::knob(ui, cfg, st, out, accent),
         Kind::ArcSlider => inputs::arc_slider(ui, cfg, st, out, accent),
         Kind::Range => inputs::range(ui, cfg, st, out, accent),
@@ -3272,9 +3538,12 @@ fn multi_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
 
 fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
     ui.label("Type");
-    egui::ComboBox::from_id_salt("ed-kind").selected_text(c.kind.label()).show_ui(ui, |ui| {
-        for k in Kind::ALL {
-            ui.selectable_value(&mut c.kind, k, k.label());
+    egui::ComboBox::from_id_salt("ed-kind").selected_text(c.kind.label()).height(500.0).show_ui(ui, |ui| {
+        for g in Kind::GROUPS {
+            ui.label(RichText::new(g).small().weak());
+            for k in Kind::ALL.into_iter().filter(|k| k.group() == g) {
+                ui.selectable_value(&mut c.kind, k, k.label());
+            }
         }
     });
     ui.end_row();
@@ -3304,6 +3573,21 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
         Kind::Knob | Kind::ArcSlider | Kind::Range | Kind::Stepper | Kind::Checkbox | Kind::Joystick | Kind::Date | Kind::Time => {
             inputs::editor_rows(ui, c);
         }
+        Kind::Clock
+        | Kind::Alarm
+        | Kind::Status
+        | Kind::Badge
+        | Kind::Shape
+        | Kind::Image
+        | Kind::Qr
+        | Kind::Table
+        | Kind::Timeline
+        | Kind::Spinner
+        | Kind::Ring
+        | Kind::Divider
+        | Kind::Panel
+        | Kind::Markdown
+        | Kind::Code => display::editor_rows(ui, c),
         Kind::Button => {
             text_row(ui, "Caption", &mut c.label, "text on the button");
             inputs::icon_row(ui, &mut c.icon);

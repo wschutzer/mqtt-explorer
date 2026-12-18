@@ -38,7 +38,7 @@ fn send_with(cfg: &WidgetCfg, default_tpl: &str, values: &[(&str, String)], out:
     send_raw(cfg, &payload, out);
 }
 
-fn value_text(cfg: &WidgetCfg, v: f64) -> String {
+pub(super) fn value_text(cfg: &WidgetCfg, v: f64) -> String {
     let t = cfg.present(&fmt_num(v, cfg.decimals));
     let f = cfg.format.trim();
     if cfg.unit.trim().is_empty() || !(f.is_empty() || f == "{value}") {

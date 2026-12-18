@@ -15,6 +15,10 @@ serde_json = { version = "1", features = ["preserve_order"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rquickjs = "0.15.0"
 egui_extras = { version = "0.32", default-features = false, features = ["datepicker"] }
+egui_commonmark = { version = "0.21", default-features = false, features = ["pulldown_cmark"] }
+qrcode = { version = "0.14", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"
 
 [profile.release]
 opt-level = 3
