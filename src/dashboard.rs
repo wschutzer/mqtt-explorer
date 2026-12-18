@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 mod chart;
 mod display;
+mod manage;
+pub use manage::save_snapshot;
 pub use chart::{clear as clear_history, ensure_loaded as ensure_history, save_dirty as save_history};
 mod inputs;
 use std::collections::{HashMap, VecDeque};
@@ -463,6 +465,8 @@ pub struct WidgetCfg {
     pub bind_text: String,
     /// Wait this long after the last change before sending (0 = at once).
     pub debounce_ms: u32,
+    /// Group name: grouped widgets are selected and moved together.
+    pub group: String,
     pub timer_secs: f64,
     pub color: [u8; 3],
 }
@@ -573,6 +577,7 @@ impl Default for WidgetCfg {
             bind_title: String::new(),
             bind_text: String::new(),
             debounce_ms: 0,
+            group: String::new(),
             on_timer: String::new(),
             timer_secs: 10.0,
             color: [0x25, 0x8c, 0xd9],
@@ -727,7 +732,7 @@ impl WidgetCfg {
 
     /// Names scripts can use for this widget: its script name and its title.
     pub fn script_names(&self) -> impl Iterator<Item = &str> {
-        [self.name.trim(), self.title.trim()].into_iter().filter(|n| !n.is_empty())
+        [self.name.trim(), self.title.trim(), self.group.trim()].into_iter().filter(|n| !n.is_empty())
     }
 
     /// Does the long press do anything?
@@ -823,6 +828,8 @@ pub struct Dashboard {
     pub source_topic: String,
     /// Replace this dashboard whenever a new version arrives on `source_topic`.
     pub follow: bool,
+    /// Color scheme key ("" = the theme's colors).
+    pub scheme: String,
 }
 
 impl Default for Dashboard {
@@ -834,6 +841,7 @@ impl Default for Dashboard {
             widgets: Vec::new(),
             source_topic: String::new(),
             follow: false,
+            scheme: String::new(),
         }
     }
 }
@@ -1383,6 +1391,14 @@ pub struct DashUi {
     /// Toolbar asked for the share / load windows (handled by the app).
     pub share_request: bool,
     pub load_request: bool,
+    /// Edit mode: selected widgets, and widgets copied inside the program.
+    selected: std::collections::HashSet<u64>,
+    clip: Vec<WidgetCfg>,
+    /// Snapshots window.
+    snap_open: bool,
+    snap_name: String,
+    snap_list: Vec<manage::SnapEntry>,
+    snap_confirm: Option<std::path::PathBuf>,
 }
 
 struct DragOp {
@@ -1431,6 +1447,23 @@ pub fn show(ui: &mut egui::Ui, dui: &mut DashUi, cx: DashCtx<'_>) {
 
     toolbar(ui, dui, dashboards, current, next_id, out);
     ui.separator();
+    manage::snapshots_window(ui.ctx(), dui, dashboards, current, states, next_id, out);
+    if dui.edit_mode && dui.editor.is_none() && ui.ctx().memory(|m| m.focused().is_none()) {
+        let (copy, paste) = ui.input(|i| {
+            let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            let paste = i.events.iter().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None });
+            (copy, paste)
+        });
+        if copy && !dui.selected.is_empty() {
+            copy_selection(ui.ctx(), dui, &dashboards[*current], out);
+        }
+        if let Some(text) = paste {
+            match manage::parse_widgets(&text) {
+                Some(ws) => paste_widgets(dui, &mut dashboards[*current], &ws, next_id, out),
+                None => out.push(DashAction::Info("The clipboard holds no widgets".into())),
+            }
+        }
+    }
 
     let dash = &mut dashboards[*current];
     if dash.widgets.is_empty() {
@@ -1531,6 +1564,25 @@ fn toolbar(
             if ui.add(egui::DragValue::new(&mut d.row_height).range(50.0..=600.0).speed(2.0).suffix(" px")).changed() {
                 out.push(DashAction::Changed);
             }
+            let scheme_name = manage::SCHEMES.iter().find(|s| s.key == d.scheme).map_or("Theme default", |s| s.name);
+            egui::ComboBox::from_id_salt("dash-scheme").selected_text(format!("Colors: {scheme_name}")).show_ui(ui, |ui| {
+                for sc in &manage::SCHEMES {
+                    let swatch = Color32::from_rgb(sc.accent[0], sc.accent[1], sc.accent[2]);
+                    let r = ui.horizontal(|ui| {
+                        let (rr, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(rr, CornerRadius::same(2), swatch);
+                        ui.selectable_label(d.scheme == sc.key, sc.name)
+                    });
+                    if r.inner.clicked() {
+                        d.scheme = sc.key.to_string();
+                        out.push(DashAction::Changed);
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Widgets in the default blue take the scheme's color");
+            ui.separator();
+            selection_tools(ui, dui, dashboards, *current, next_id, out);
         }
         ui.separator();
         if ui.button("Export").on_hover_text("Copy this dashboard as JSON to the clipboard").clicked() {
@@ -1542,6 +1594,10 @@ fn toolbar(
         if ui.button("Import\u{2026}").on_hover_text("Paste a dashboard exported as JSON").clicked() {
             dui.import_open = true;
             dui.import_error.clear();
+        }
+        if ui.button("Snapshots\u{2026}").on_hover_text("Save or restore all dashboards").clicked() {
+            dui.snap_open = true;
+            dui.snap_list = manage::list_snapshots();
         }
         ui.separator();
         if ui.button("Share via MQTT\u{2026}").on_hover_text("Publish this dashboard to a topic so other terminals can load it").clicked() {
@@ -1567,6 +1623,7 @@ fn toolbar(
             ui.horizontal(|ui| {
                 if ui.button("Delete").clicked() {
                     if dashboards.len() > 1 {
+                        let _ = manage::save_snapshot(dashboards, &format!("Before deleting \u{201c}{name}\u{201d}"), true);
                         dashboards.remove(*current);
                         *current = current.saturating_sub(1);
                         out.push(DashAction::SubsChanged);
@@ -1633,6 +1690,100 @@ fn toolbar(
 const GAP: f32 = 8.0;
 
 #[allow(clippy::too_many_arguments)]
+fn copy_selection(ctx: &egui::Context, dui: &mut DashUi, dash: &Dashboard, out: &mut Vec<DashAction>) {
+    let ws: Vec<WidgetCfg> = dash.widgets.iter().filter(|w| dui.selected.contains(&w.id)).cloned().collect();
+    if ws.is_empty() {
+        return;
+    }
+    ctx.copy_text(manage::widgets_json(&ws));
+    out.push(DashAction::Info(format!("{} widget(s) copied; paste them with Paste or Ctrl+V, here or in another dashboard", ws.len())));
+    dui.clip = ws;
+}
+
+fn paste_widgets(dui: &mut DashUi, dash: &mut Dashboard, ws: &[WidgetCfg], next_id: &mut u64, out: &mut Vec<DashAction>) {
+    let ids = manage::paste_into(dash, ws, next_id);
+    dui.selected = ids.iter().copied().collect();
+    for id in &ids {
+        out.push(DashAction::Seed(*id));
+    }
+    out.push(DashAction::SubsChanged);
+    out.push(DashAction::Changed);
+    out.push(DashAction::Info(format!("{} widget(s) pasted", ids.len())));
+}
+
+/// Edit-mode toolbar part: paste, and what can be done with the selection.
+fn selection_tools(ui: &mut egui::Ui, dui: &mut DashUi, dashboards: &mut [Dashboard], current: usize, next_id: &mut u64, out: &mut Vec<DashAction>) {
+    if ui.add_enabled(!dui.clip.is_empty(), egui::Button::new("Paste")).on_hover_text("Paste copied widgets (Ctrl+V also takes widgets from the clipboard)").clicked() {
+        let ws = dui.clip.clone();
+        paste_widgets(dui, &mut dashboards[current], &ws, next_id, out);
+    }
+    dui.selected.retain(|id| dashboards[current].widgets.iter().any(|w| w.id == *id));
+    let n = dui.selected.len();
+    if n == 0 {
+        ui.label(RichText::new("click widgets to select them").weak().size(11.0));
+        return;
+    }
+    ui.label(RichText::new(format!("{n} selected")).strong());
+    if ui.button("Copy").on_hover_text("Ctrl+C").clicked() {
+        copy_selection(ui.ctx(), dui, &dashboards[current], out);
+    }
+    let remove = |dui: &mut DashUi, dash: &mut Dashboard, out: &mut Vec<DashAction>| {
+        dash.widgets.retain(|w| !dui.selected.contains(&w.id));
+        for id in dui.selected.drain() {
+            chart::clear(id, None);
+        }
+        out.push(DashAction::SubsChanged);
+        out.push(DashAction::Changed);
+    };
+    if ui.button("Cut").clicked() {
+        copy_selection(ui.ctx(), dui, &dashboards[current], out);
+        remove(dui, &mut dashboards[current], out);
+        return;
+    }
+    if ui.button("Delete").clicked() {
+        remove(dui, &mut dashboards[current], out);
+        return;
+    }
+    let grouped = dashboards[current].widgets.iter().filter(|w| dui.selected.contains(&w.id)).any(|w| !w.group.is_empty());
+    if n > 1 && ui.button("Group").on_hover_text("Grouped widgets are selected and moved together; scripts reach them as widgets.<group>").clicked() {
+        let g = manage::group(&mut dashboards[current], &dui.selected);
+        out.push(DashAction::Changed);
+        out.push(DashAction::Info(format!("Grouped as \u{201c}{g}\u{201d}")));
+    }
+    if grouped && ui.button("Ungroup").clicked() {
+        for w in dashboards[current].widgets.iter_mut().filter(|w| dui.selected.contains(&w.id)) {
+            w.group.clear();
+        }
+        out.push(DashAction::Changed);
+    }
+    if dashboards.len() > 1 {
+        ui.menu_button("Move to \u{25b8}", |ui| {
+            for i in (0..dashboards.len()).filter(|i| *i != current) {
+                if ui.button(&dashboards[i].name).clicked() {
+                    let ws: Vec<WidgetCfg> = dashboards[current].widgets.iter().filter(|w| dui.selected.contains(&w.id)).cloned().collect();
+                    let mut ids_next = *next_id;
+                    let new_ids = manage::paste_into(&mut dashboards[i], &ws, &mut ids_next);
+                    // A move keeps the widgets' ids (and with them their history).
+                    let new: Vec<(u64, u64)> = new_ids.into_iter().zip(ws.iter().map(|w| w.id)).collect();
+                    for w in dashboards[i].widgets.iter_mut() {
+                        if let Some((_, old)) = new.iter().find(|(n, _)| *n == w.id) {
+                            w.id = *old;
+                        }
+                    }
+                    dashboards[current].widgets.retain(|w| !dui.selected.contains(&w.id));
+                    dui.selected.clear();
+                    out.push(DashAction::Changed);
+                    out.push(DashAction::Info(format!("Moved to \u{201c}{}\u{201d}", dashboards[i].name)));
+                    ui.close();
+                }
+            }
+        });
+    }
+    if ui.button("Select none").clicked() {
+        dui.selected.clear();
+    }
+}
+
 fn grid(
     ui: &mut egui::Ui,
     dui: &mut DashUi,
@@ -1652,9 +1803,20 @@ fn grid(
         if dui.edit_mode {
             rows += 2;
         }
-        let total = vec2(width, rows as f32 * (rh + GAP));
-        let (area, _) = ui.allocate_exact_size(total, Sense::hover());
+        let total = vec2(width, (rows as f32 * (rh + GAP)).max(ui.available_height() - 4.0));
+        let (area, bg_resp) = ui.allocate_exact_size(total, Sense::click());
         let origin = area.min;
+        let dark = ui.visuals().dark_mode;
+        let scheme = manage::scheme(&dash.scheme);
+        let scheme_card = scheme.map(|s| manage::scheme_colors(s, dark).0);
+        if let Some(sc) = scheme {
+            let bg = manage::scheme_colors(sc, dark).1;
+            ui.painter().rect_filled(area.expand(4.0), CornerRadius::same(6), bg);
+        }
+        let scheme_accent = scheme.map(|s| Color32::from_rgb(s.accent[0], s.accent[1], s.accent[2]));
+        if dui.edit_mode && bg_resp.clicked() {
+            dui.selected.clear();
+        }
         let cell = move |col: u32, row: u32, w: u32, h: u32| {
             Rect::from_min_size(
                 origin + vec2(col as f32 * (cell_w + GAP), row as f32 * (rh + GAP)),
@@ -1679,6 +1841,22 @@ fn grid(
         let mut edit_req = None;
         let mut dup_req = None;
         let mut del_req = None;
+        let mut copy_req: Option<u64> = None;
+        // Group outlines in edit mode.
+        if dui.edit_mode {
+            let mut groups: HashMap<&str, Rect> = HashMap::new();
+            for w in dash.widgets.iter().filter(|w| !w.group.is_empty()) {
+                let (c, r, ww, hh) = fit(w);
+                let rect = cell(c, r, ww, hh);
+                groups.entry(w.group.as_str()).and_modify(|u| *u = u.union(rect)).or_insert(rect);
+            }
+            let col = ui.visuals().selection.stroke.color.gamma_multiply(0.7);
+            for (name, r) in groups {
+                let r = r.expand(GAP / 2.0 - 0.5);
+                ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(1.5_f32, col), StrokeKind::Inside);
+                ui.painter().text(r.left_bottom() + vec2(8.0, -1.0), Align2::LEFT_BOTTOM, format!("\u{25a3} {name}"), FontId::proportional(10.0), col);
+            }
+        }
         for w in &dash.widgets {
             let (c, r, ww, hh) = fit(w);
             let rect = cell(c, r, ww, hh);
@@ -1689,7 +1867,7 @@ fn grid(
                 continue;
             }
             if !w.kind.frameless() || dui.edit_mode {
-                card(ui, rect, dragging_this);
+                card(ui, rect, dragging_this, scheme_card);
             }
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -1705,7 +1883,8 @@ fn grid(
                 // Edit mode shows hidden widgets faintly.
                 child.multiply_opacity(0.35);
             }
-            body(&mut child, w, st, out, now);
+            let accent = if w.color == manage::DEFAULT_COLOR { scheme_accent } else { None };
+            body(&mut child, w, st, out, now, accent);
 
             if dui.edit_mode {
                 let resp = ui.interact(rect, Id::new(("wmove", w.id)), Sense::click_and_drag());
@@ -1725,16 +1904,35 @@ fn grid(
                 }
                 if resp.double_clicked() {
                     edit_req = Some(w.id);
+                } else if resp.clicked() {
+                    let add = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift || i.modifiers.command);
+                    let members = manage::group_of(dash, w.id);
+                    if add {
+                        if dui.selected.contains(&w.id) {
+                            for m in &members {
+                                dui.selected.remove(m);
+                            }
+                        } else {
+                            dui.selected.extend(members);
+                        }
+                    } else {
+                        dui.selected = members.into_iter().collect();
+                    }
+                }
+                if dui.selected.contains(&w.id) {
+                    let sel = ui.visuals().selection.stroke.color;
+                    ui.painter().rect_stroke(rect.expand(1.0), CornerRadius::same(9), Stroke::new(3.0_f32, sel), StrokeKind::Outside);
                 }
                 // Small tool buttons in the top-right corner.
                 let bs = 22.0;
                 let mut x = rect.right() - 4.0 - bs;
-                for (txt, tip, kind) in [("\u{1f5d1}", "Delete", 2), ("\u{29c9}", "Duplicate", 1), ("\u{270f}", "Edit", 0)] {
+                for (txt, tip, kind) in [("\u{1f5d1}", "Delete", 2), ("\u{29c9}", "Duplicate", 1), ("\u{1f4cb}", "Copy (to paste here, in another dashboard or another program)", 3), ("\u{270f}", "Edit", 0)] {
                     let r = Rect::from_min_size(pos2(x, rect.top() + 4.0), vec2(bs, bs));
                     if ui.put(r, egui::Button::new(txt).small()).on_hover_text(tip).clicked() {
                         match kind {
                             0 => edit_req = Some(w.id),
                             1 => dup_req = Some(w.id),
+                            3 => copy_req = Some(w.id),
                             _ => del_req = Some(w.id),
                         }
                     }
@@ -1776,16 +1974,46 @@ fn grid(
                     let nr = ((tl.y / (rh + GAP)).round() as i64).max(0) as u32;
                     (nc, nr, ww, hh)
                 };
-                let ok = !dash.collides(target.0, target.1, target.2, target.3, w.id);
-                let ghost = cell(target.0, target.1, target.2, target.3);
+                // A grouped widget moves its whole group by the same offset.
+                let members: Vec<u64> = if op.resize { vec![w.id] } else { manage::group_of(dash, w.id) };
+                let (dc, dr) = (target.0 as i64 - c as i64, target.1 as i64 - r as i64);
+                let moved: Vec<(u64, (u32, u32, u32, u32))> = dash
+                    .widgets
+                    .iter()
+                    .filter(|o| members.contains(&o.id))
+                    .map(|o| {
+                        if o.id == w.id {
+                            (o.id, target)
+                        } else {
+                            let (oc, or, ow, oh) = fit(o);
+                            (o.id, ((oc as i64 + dc).max(-1000) as u32, (or as i64 + dr).max(-1000) as u32, ow, oh))
+                        }
+                    })
+                    .collect();
+                let ok = moved.iter().all(|(id, t)| {
+                    let inside = if *id == w.id {
+                        true
+                    } else {
+                        let (oc, or, _, _) = fit(dash.widgets.iter().find(|o| o.id == *id).unwrap());
+                        oc as i64 + dc >= 0 && or as i64 + dr >= 0 && (oc as i64 + dc) as u32 + t.2 <= cols
+                    };
+                    inside
+                        && !dash.widgets.iter().any(|o| {
+                            !members.contains(&o.id) && t.0 < o.col + o.w && o.col < t.0 + t.2 && t.1 < o.row + o.h && o.row < t.1 + t.3
+                        })
+                });
                 let color = if ok { ui.visuals().selection.stroke.color } else { ui.visuals().error_fg_color };
-                ui.painter().rect_filled(ghost, CornerRadius::same(8), color.gamma_multiply(0.15));
-                ui.painter().rect_stroke(ghost, CornerRadius::same(8), Stroke::new(2.0_f32, color), StrokeKind::Inside);
+                for (_, t) in &moved {
+                    let ghost = cell(t.0, t.1, t.2, t.3);
+                    ui.painter().rect_filled(ghost, CornerRadius::same(8), color.gamma_multiply(0.15));
+                    ui.painter().rect_stroke(ghost, CornerRadius::same(8), Stroke::new(2.0_f32, color), StrokeKind::Inside);
+                }
                 if released {
                     if ok && target != (w.col, w.row, w.w, w.h) {
-                        let id = w.id;
-                        if let Some(w) = dash.widgets.iter_mut().find(|w| w.id == id) {
-                            (w.col, w.row, w.w, w.h) = target;
+                        for (id, t) in moved {
+                            if let Some(o) = dash.widgets.iter_mut().find(|o| o.id == id) {
+                                (o.col, o.row, o.w, o.h) = t;
+                            }
                         }
                         out.push(DashAction::Changed);
                     }
@@ -1813,6 +2041,10 @@ fn grid(
                 out.push(DashAction::Changed);
             }
         }
+        if let Some(id) = copy_req {
+            dui.selected = [id].into_iter().collect();
+            copy_selection(ui.ctx(), dui, dash, out);
+        }
         if let Some(id) = del_req {
             dash.widgets.retain(|w| w.id != id);
             states.remove(&id);
@@ -1823,9 +2055,9 @@ fn grid(
     });
 }
 
-fn card(ui: &egui::Ui, rect: Rect, highlight: bool) {
+fn card(ui: &egui::Ui, rect: Rect, highlight: bool, scheme_fill: Option<Color32>) {
     let v = ui.visuals();
-    let fill = if v.dark_mode { v.faint_bg_color.gamma_multiply(1.6) } else { v.extreme_bg_color };
+    let fill = scheme_fill.unwrap_or(if v.dark_mode { v.faint_bg_color.gamma_multiply(1.6) } else { v.extreme_bg_color });
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     let stroke = if highlight {
         Stroke::new(1.0_f32, v.selection.stroke.color)
@@ -1849,8 +2081,8 @@ fn center_v(ui: &mut egui::Ui, h: f32) {
 }
 
 /// The inside of a widget card.
-fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashAction>, now: f64) {
-    let accent = st.disp_color.unwrap_or_else(|| cfg.accent());
+fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashAction>, now: f64, scheme_accent: Option<Color32>) {
+    let accent = st.disp_color.or(scheme_accent).unwrap_or_else(|| cfg.accent());
     chart::ensure_loaded(cfg, st);
     if cfg.kind == Kind::Divider {
         display::divider(ui, cfg, accent);
@@ -3661,6 +3893,7 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
         ui.end_row();
     }
     text_row(ui, "Script name", &mut c.name, "optional: widgets.<name> in scripts, e.g. pump");
+    text_row(ui, "Group", &mut c.group, "optional: widgets with the same group move together");
 
     match c.kind {
         Kind::Knob | Kind::ArcSlider | Kind::Range | Kind::Stepper | Kind::Checkbox | Kind::Joystick | Kind::Date | Kind::Time => {

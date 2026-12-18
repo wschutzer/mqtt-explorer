@@ -93,16 +93,25 @@ pub fn load() -> (Config, Option<String>) {
                 if c.dashboards.is_empty() {
                     c.dashboards.push(Dashboard::default());
                 }
+                // This file worked: keep it as the last known good one.
+                write_private(&last_good_path(), &text).ok();
                 (c, None)
             }
             Err(e) => {
                 // Keep the broken file around instead of overwriting it silently.
                 let backup = path.with_extension("json.broken");
                 let _ = std::fs::rename(&path, &backup);
-                (
-                    Config::default(),
-                    Some(format!("Settings file was unreadable ({e}); saved as {}", backup.display())),
-                )
+                let good = std::fs::read_to_string(last_good_path()).ok().and_then(|t| serde_json::from_str::<Config>(&t).ok());
+                match good {
+                    Some(c) => (
+                        c,
+                        Some(format!("Settings file was unreadable ({e}); saved as {} and the last good settings were loaded", backup.display())),
+                    ),
+                    None => (
+                        Config::default(),
+                        Some(format!("Settings file was unreadable ({e}); saved as {}", backup.display())),
+                    ),
+                }
             }
         },
         Err(_) => (import_legacy(), None),
@@ -142,6 +151,23 @@ fn import_legacy() -> Config {
         }
     }
     c
+}
+
+fn last_good_path() -> PathBuf {
+    config_path().with_extension("last-good.json")
+}
+
+/// Write a file readable only by the user.
+fn write_private(path: &std::path::Path, text: &str) -> Result<(), String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|e| e.to_string())?;
+    f.write_all(text.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// Write atomically, readable only by the user (it may hold a password).

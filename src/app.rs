@@ -96,6 +96,9 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (cfg, warning) = config::load();
+        if warning.is_none() && cfg.dashboards.iter().any(|d| !d.widgets.is_empty()) {
+            let _ = dashboard::save_snapshot(&cfg.dashboards, "Start of session", true);
+        }
         let (link, rx) = Link::new(cc.egui_ctx.clone());
         if cfg.zoom > 0.3 && cfg.zoom < 4.0 {
             cc.egui_ctx.set_zoom_factor(cfg.zoom);

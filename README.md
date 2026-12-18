@@ -88,8 +88,19 @@ The dashboard subscribes to widget topics automatically, in addition to your own
 
 * **Add widget** places a new widget in the first free cell. The widgets are grouped into Controls, Meters, Indicators, Data and media, and Layout.
 * Drag a card to move it. Drag its bottom-right corner to resize it.
-* Use the ✏ ⧉ 🗑 buttons to edit, duplicate or delete a card. Double-clicking a card also edits it.
+* Use the ✏ 📋 ⧉ 🗑 buttons to edit, copy, duplicate or delete a card. Double-clicking a card also edits it.
 * Set the number of columns and the row height in the toolbar.
+* **Colors** picks a color scheme for the dashboard (Ocean, Forest, Sunset, Graphite, Neon, High contrast). Widgets left in the default blue take the scheme's color.
+* **Selecting:** click a card to select it; Ctrl+click adds more. With a selection:
+  * **Copy** (Ctrl+C), **Cut**, **Delete**.
+  * **Paste** (Ctrl+V) adds copied widgets to the dashboard shown, keeping their arrangement, at the first place they fit. Widgets copied here can be pasted into another dashboard, or into another copy of the program on another computer: the clipboard holds them as JSON.
+  * **Move to ▸** another dashboard.
+  * **Group**: grouped widgets are selected and moved together, show a frame with the group's name, and scripts reach them all as `widgets.<group>` (e.g. `widgets.group1.visible = false`).
+
+**Snapshots…** saves all dashboards under a name and restores them later.
+Restoring first takes a snapshot of the current dashboards, so it can be undone.
+Snapshots are also taken automatically when the program starts (if anything changed) and before a dashboard is deleted or replaced; the newest 8 automatic ones are kept, in `~/.config/mqtt-explorer/snapshots/`.
+The settings file itself is copied to `config.last-good.json` each time it loads correctly; if it is ever damaged, that copy is loaded instead.
 
 On an empty dashboard, **Add example widgets** creates a demo on `demo/…` topics. To try it out:
 
