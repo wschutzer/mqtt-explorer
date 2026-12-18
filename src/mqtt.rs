@@ -334,10 +334,18 @@ struct NetCtx {
 
 impl NetCtx {
     fn send(&self, ev: NetEvent) {
+        let is_msg = matches!(ev, NetEvent::Msg { .. });
         if let Err(TrySendError::Full(_)) = self.tx.try_send(ev) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        self.ctx.request_repaint();
+        if is_msg {
+            // Bursts of messages share one frame: at most 20 redraws a
+            // second (10 with economical animations).
+            let ms = if crate::dashboard::animation_level() == 0 { 50 } else { 100 };
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(ms));
+        } else {
+            self.ctx.request_repaint();
+        }
     }
 
     fn status(&self, state: LinkState, text: String) {

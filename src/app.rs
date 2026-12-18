@@ -66,6 +66,7 @@ pub struct App {
     engine: Option<Engine>,
     /// Topic column width for the current set of visible rows.
     name_w_cache: (u64, f32),
+    frames: u64,
     /// Next run time of each widget's timer script.
     timers: HashMap<u64, f64>,
     share_open: bool,
@@ -139,6 +140,7 @@ impl App {
             next_id,
             engine,
             name_w_cache: (u64::MAX, 0.0),
+            frames: 0,
             timers: HashMap::new(),
             share_open: false,
             share_topic: String::new(),
@@ -281,7 +283,9 @@ impl App {
             self.rate_count = 0;
             self.rate_t0 = t;
         }
-        if self.active {
+        // Refresh the message rate once a second while messages arrive,
+        // once more to show it fall to zero, then not at all.
+        if self.active && (self.rate_count > 0 || self.rate > 0.0) {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
@@ -792,6 +796,26 @@ impl App {
                         ui.label("Theme");
                         egui::widgets::global_theme_preference_buttons(ui);
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Animations");
+                        for (key, name, tip) in [
+                            ("smooth", "Smooth", "Fluid needles, rolling drums and a 20 fps meter disc"),
+                            ("economy", "Economy", "Fewer frames: the meter disc steps 4 times a second, short animations, at most 10 updates a second from messages"),
+                            ("off", "Off", "No movement: values jump to their place, meter discs stand still. Least CPU."),
+                        ] {
+                            if ui.selectable_label(self.cfg.animations == key, name).on_hover_text(tip).clicked() {
+                                self.cfg.animations = key.into();
+                                self.dirty = true;
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Each redraw costs CPU; with a software compositor (Raspberry Pi 3) the whole window is copied for every frame.",
+                        )
+                        .weak()
+                        .size(11.0),
+                    );
                     ui.horizontal(|ui| {
                         ui.label(format!("Zoom {:.0} %", ui.ctx().zoom_factor() * 100.0));
                         if ui.button("\u{2212}").clicked() {
@@ -1374,6 +1398,17 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let level = match self.cfg.animations.as_str() {
+            "smooth" => 0,
+            "off" => 2,
+            _ => 1,
+        };
+        if level != dashboard::animation_level() || self.frames == 0 {
+            dashboard::set_animation_level(level);
+            // egui's own transitions (switches, collapsing sections).
+            ctx.style_mut(|s| s.animation_time = if level == 2 { 0.0 } else { 1.0 / 12.0 });
+        }
+        self.frames += 1;
         self.poll_network(ctx);
 
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| self.tab_bar(ui));

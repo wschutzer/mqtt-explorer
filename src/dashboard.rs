@@ -221,6 +221,13 @@ pub struct WidgetCfg {
     pub digits: u32,
     /// Energy meter: spinning disc showing the current power.
     pub show_disc: bool,
+    /// Energy meter: field with the measured power in the same message
+    /// (empty = estimate it from the total).
+    pub power_json_path: String,
+    pub power_unit: String,
+    /// Energy meter: more fields of the same message, one per line:
+    /// `path=unit` or `path=text with {value}`.
+    pub extra_fields: String,
     /// Energy meter: show this month's total too.
     pub show_month: bool,
     /// Energy meter: topic with the monthly total (empty = worked out from the total).
@@ -285,6 +292,9 @@ impl Default for WidgetCfg {
             show_minmax: false,
             digits: 6,
             show_disc: true,
+            power_json_path: String::new(),
+            power_unit: "W".into(),
+            extra_fields: String::new(),
             show_month: false,
             month_topic: String::new(),
             month_json_path: String::new(),
@@ -559,6 +569,10 @@ pub struct WState {
     energy_inc_gap: f64,
     /// units per hour
     power: Option<f64>,
+    /// Measured power from the message (value, time).
+    power_measured: Option<(f64, f64)>,
+    /// Extra readings, rendered, in the order of `extra_fields`.
+    extras: Vec<Option<String>>,
     disc_angle: f32,
     disc_t: f64,
     pub month_base: Option<MonthBase>,
@@ -574,6 +588,20 @@ pub struct WState {
 impl WState {
     pub fn on_message(&mut self, cfg: &WidgetCfg, topic: &str, payload: &[u8], ts: f64) {
         let raw = String::from_utf8_lossy(payload);
+        if cfg.kind == Kind::Energy && !cfg.power_json_path.trim().is_empty() {
+            if let Some(p) = json_extract(&raw, &cfg.power_json_path).as_deref().and_then(parse_number) {
+                self.power_measured = Some((p, ts));
+            }
+        }
+        if cfg.kind == Kind::Energy {
+            let fields = extra_fields(&cfg.extra_fields);
+            self.extras.resize(fields.len(), None);
+            for (slot, (path, text)) in self.extras.iter_mut().zip(fields) {
+                if let Some(v) = json_extract(&raw, path) {
+                    *slot = Some(extra_text(&v, text));
+                }
+            }
+        }
         let val = if cfg.json_path.trim().is_empty() {
             raw.trim().to_string()
         } else {
@@ -647,8 +675,9 @@ impl WState {
 impl WState {
     fn energy_reading(&mut self, cfg: &WidgetCfg, v: f64, ts: f64) {
         // Rolling drums: start from what is shown now.
-        let shown = self.odo.map(|o| odo_value(o, ts)).unwrap_or(v);
-        self.odo = Some((shown, v, ts));
+        let target = snap_down(v, cfg.decimals.clamp(0, 4) as u32);
+        let shown = self.odo.map(|o| odo_value(o, ts)).unwrap_or(target);
+        self.odo = Some((shown, target, ts));
         // Power from the rate of increase.
         match self.energy_last {
             Some((_, lv)) if v < lv => {
@@ -716,6 +745,16 @@ impl WState {
         (month_key(ts) == b.month).then(|| (v - b.value).max(0.0))
     }
 
+    /// Current power and its unit: measured if the widget has a power field,
+    /// else estimated from the total.
+    fn power_reading(&self, cfg: &WidgetCfg, now: f64) -> Option<(f64, String)> {
+        if !cfg.power_json_path.trim().is_empty() {
+            let unit = if cfg.power_unit.trim().is_empty() { "W".to_string() } else { cfg.power_unit.trim().to_string() };
+            return self.power_measured.map(|(p, _)| (p, unit));
+        }
+        self.power_now(now).map(|p| (p, power_unit(&cfg.unit)))
+    }
+
     /// Estimated power (units per hour), falling off when no increase comes.
     fn power_now(&self, now: f64) -> Option<f64> {
         let p = self.power?;
@@ -732,9 +771,73 @@ impl WState {
     }
 }
 
+/// `path=text` lines of an energy meter's extra readings.
+fn extra_fields(spec: &str) -> Vec<(&str, &str)> {
+    spec.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            if l.is_empty() || l.starts_with('#') {
+                return None;
+            }
+            let (path, text) = l.split_once('=').unwrap_or((l, ""));
+            Some((path.trim(), text.trim()))
+        })
+        .filter(|(p, _)| !p.is_empty())
+        .collect()
+}
+
+/// "230.4" + "V" -> "230.4 V"; "0.98" + "PF {value}" -> "PF 0.98".
+fn extra_text(value: &str, text: &str) -> String {
+    let v = value.trim();
+    if text.contains("{value}") {
+        text.replace("{value}", v)
+    } else if text.is_empty() {
+        v.to_string()
+    } else {
+        format!("{v} {text}")
+    }
+}
+
+/// How much the widgets move: 0 = smooth, 1 = economy, 2 = off.
+/// Every frame costs CPU twice: drawing it and, with a software
+/// compositor (as on a Raspberry Pi 3), copying the whole window.
+static ANIMATION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+pub fn set_animation_level(level: u8) {
+    ANIMATION.store(level.min(2), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn animation_level() -> u8 {
+    ANIMATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ask for another frame for an animation in `r`, `smooth_ms` or
+/// `economy_ms` from now, but only while it can be seen: not scrolled
+/// away, window not minimized. With animations off, never.
+fn animate_frame(ui: &egui::Ui, r: Rect, smooth_ms: u64, economy_ms: u64) {
+    let ms = match animation_level() {
+        0 => smooth_ms,
+        1 => economy_ms,
+        _ => return,
+    };
+    let minimized = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
+    if !minimized && ui.is_rect_visible(r) {
+        ui.ctx().request_repaint_after(Duration::from_millis(ms));
+    }
+}
+
+/// Round a reading down to what the drums can show (meters never round up).
+fn snap_down(v: f64, decimals: u32) -> f64 {
+    let f = 10f64.powi(decimals as i32);
+    ((v * f) + 1e-6).floor() / f
+}
+
 /// Value shown by rolling drums at time `t`.
 fn odo_value((from, to, t0): (f64, f64, f64), t: f64) -> f64 {
     const DUR: f64 = 0.9;
+    if animation_level() == 2 {
+        return to;
+    }
     let k = ((t - t0) / DUR).clamp(0.0, 1.0);
     let e = 1.0 - (1.0 - k).powi(3);
     from + (to - from) * e
@@ -1366,7 +1469,8 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
             let (lo, hi) = cfg.range();
             // Slightly past the ends = pegged needle, like a real meter.
             let target = val.map(|v| ((v - lo) / (hi - lo)).clamp(-0.03, 1.03) as f32).unwrap_or(0.0);
-            let needle = ui.ctx().animate_value_with_time(Id::new(("needle", cfg.id)), target, 0.4);
+            let swing = [0.4, 0.25, 0.0][animation_level() as usize];
+            let needle = ui.ctx().animate_value_with_time(Id::new(("needle", cfg.id)), target, swing);
             draw_meter(&ui.painter_at(r), ui.visuals(), r, cfg, val, needle);
         }
 
@@ -1380,21 +1484,32 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
             let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
             let shown = st.odo.map(|o| odo_value(o, now));
             if st.odo.is_some_and(|(_, _, t0)| now - t0 < 1.0) {
-                ui.ctx().request_repaint();
+                animate_frame(ui, r, 33, 100); // drums rolling: 30 (economy 10) frames a second
             }
-            let power = st.power_now(now);
-            let rev_s = if cfg.show_disc { power.map(|p| disc_speed(&cfg.unit, p)).unwrap_or(0.0) } else { 0.0 };
+            let power = st.power_reading(cfg, now);
+            let rev_s = if cfg.show_disc && animation_level() < 2 {
+                power.as_ref().map(|(p, u)| disc_speed(u, *p)).unwrap_or(0.0)
+            } else {
+                0.0
+            };
             let dt = (now - st.disc_t).clamp(0.0, 0.25);
             st.disc_t = now;
             if rev_s > 0.0 {
                 st.disc_angle = (st.disc_angle + (rev_s * dt * std::f64::consts::TAU) as f32) % std::f32::consts::TAU;
-                ui.ctx().request_repaint_after(Duration::from_millis(40));
+                animate_frame(ui, r, 50, 250); // disc: 20 (economy 4) frames a second
             }
             let month = if cfg.show_month { Some(st.month_total(cfg)) } else { None };
             let partial = cfg.month_topic.trim().is_empty()
                 && st.month_base.as_ref().is_some_and(|b| !b.exact && month.flatten().is_some());
             let since = st.month_base.as_ref().map(|b| b.since).unwrap_or(0.0);
-            draw_energy(&ui.painter_at(r), r, cfg, shown, power, st.disc_angle, month, partial.then_some(since));
+            let extras: Vec<String> = st.extras.iter().flatten().cloned().collect();
+            let has_extras = !extra_fields(&cfg.extra_fields).is_empty();
+            draw_energy(
+                &ui.painter_at(r),
+                r,
+                cfg,
+                EnergyView { value: shown, power, disc_angle: st.disc_angle, month, partial_since: partial.then_some(since), extras, has_extras },
+            );
         }
 
         Kind::BarMeter => {
@@ -1402,7 +1517,7 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
             let val = st.value.as_deref().and_then(parse_number);
             draw_bar_meter(&ui.painter_at(r), ui.visuals(), r, cfg, st, val, now);
             if cfg.peak_hold && now - st.peak_ts < 3.5 {
-                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                animate_frame(ui, r, 500, 500);
             }
         }
 
@@ -1909,7 +2024,7 @@ fn draw_seven_seg(p: &Painter, origin: Pos2, h: f32, mask: u8, lit: Color32, gho
 }
 
 /// Multimeter-style LCD readout.
-/// Disc revolutions per second for a power in `unit`/h.
+/// Disc revolutions per second for a power in `unit` (W, kW, MW; others as kW).
 fn disc_speed(unit: &str, per_hour: f64) -> f64 {
     let u = unit.trim();
     let kw = if u.starts_with("MW") {
@@ -2027,17 +2142,20 @@ fn draw_drums(p: &Painter, origin: Pos2, h: f32, positions: &[f64], decimals: us
     win
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_energy(
-    p: &Painter,
-    rect: Rect,
-    cfg: &WidgetCfg,
+/// What an energy meter shows.
+struct EnergyView {
     value: Option<f64>,
-    power: Option<f64>,
+    power: Option<(f64, String)>,
     disc_angle: f32,
+    /// None = no month counter; Some(None) = counter without a value yet.
     month: Option<Option<f64>>,
     partial_since: Option<f64>,
-) {
+    extras: Vec<String>,
+    has_extras: bool,
+}
+
+fn draw_energy(p: &Painter, rect: Rect, cfg: &WidgetCfg, view: EnergyView) {
+    let EnergyView { value, power, disc_angle, month, partial_since, extras, has_extras } = view;
     let digits = cfg.digits.clamp(1, 12);
     let decimals = cfg.decimals.clamp(0, 4) as u32;
     let n = (digits + decimals) as f32;
@@ -2066,7 +2184,10 @@ fn draw_energy(
     let disc = cfg.show_disc;
     // Heights in units of the drum height: a drum window is 1.2 (frame
     // included), the disc slot 0.42, the month label 0.4 and its drums 0.62.
-    let units_h = 1.2 + if disc { 0.2 + 0.42 } else { 0.0 } + if has_month { 0.2 + 0.4 + 0.62 * 1.2 } else { 0.0 };
+    let units_h = 1.2
+        + if disc { 0.2 + 0.42 } else { 0.0 }
+        + if has_extras { 0.2 + 0.36 } else { 0.0 }
+        + if has_month { 0.2 + 0.4 + 0.62 * 1.2 } else { 0.0 };
     let unit_w = |h: f32| if unit.is_empty() { 0.0 } else { h * (0.25 + 0.36 * unit.chars().count() as f32) };
     let row_w = |h: f32| n * h * 0.66 + (n - 1.0) * h * 0.08 + h * 0.2 + unit_w(h);
     let mut h = (inner.height() / units_h).min(inner.width() / row_w(1.0)).max(6.0);
@@ -2112,15 +2233,33 @@ fn draw_energy(
         }
         vgrad(p, edge, Color32::from_black_alpha(60), Color32::from_black_alpha(10));
         p.rect_stroke(slot, CornerRadius::same(3), Stroke::new(1.0_f32, Color32::from_rgb(0x6a, 0x62, 0x55)), StrokeKind::Outside);
-        let ptxt = match power {
-            Some(pw) => {
-                let pu = power_unit(unit);
-                format!("\u{2248} {} {pu}", fmt_num(pw, if pw >= 100.0 { 0 } else if pw >= 10.0 { 1 } else { 2 }))
+        let ptxt = match &power {
+            Some((pw, pu)) => {
+                // Measured readings are shown as they are, estimates with "≈".
+                let approx = if cfg.power_json_path.trim().is_empty() { "\u{2248} " } else { "" };
+                let pw = *pw;
+                format!("{approx}{} {pu}", fmt_num(pw, if pw.abs() >= 100.0 { 0 } else if pw.abs() >= 10.0 { 1 } else { 2 }))
             }
             None => "\u{2013}".into(),
         };
         p.text(pos2(slot.right() + h * 0.25, slot.center().y), Align2::LEFT_CENTER, ptxt, FontId::proportional((h * 0.32).max(9.0)), ink);
         y = slot.bottom() + h * 0.2;
+    }
+
+    // Extra readings (V, A, Hz, PF ...) on an inset strip.
+    if has_extras {
+        let sh = h * 0.36;
+        let strip = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), y + sh));
+        p.rect_filled(strip, CornerRadius::same(3), Color32::from_rgb(0xdd, 0xd4, 0xbe));
+        p.rect_stroke(strip, CornerRadius::same(3), Stroke::new(1.0_f32, Color32::from_rgb(0xb5, 0xab, 0x96)), StrokeKind::Inside);
+        let text = if extras.is_empty() { "\u{2013}".to_string() } else { extras.join("  \u{b7}  ") };
+        let mut size = (sh * 0.62).max(8.0);
+        let fits = |size: f32| p.layout_no_wrap(text.clone(), FontId::proportional(size), ink).size().x;
+        while size > 8.0 && fits(size) > strip.width() - 10.0 {
+            size -= 0.5;
+        }
+        p.with_clip_rect(strip).text(strip.center(), Align2::CENTER_CENTER, text, FontId::proportional(size), ink);
+        y = strip.bottom() + h * 0.2;
     }
 
     // This month.
@@ -2134,7 +2273,7 @@ fn draw_energy(
         };
         p.text(pos2(win.left(), y), Align2::LEFT_TOP, label, label_font, soft);
         y += h * 0.4;
-        let positions = odo_positions(m.unwrap_or(0.0), digits.saturating_sub(1).max(2), decimals);
+        let positions = odo_positions(snap_down(m.unwrap_or(0.0), decimals), digits.saturating_sub(1).max(2), decimals);
         let mwin = draw_drums(p, pos2(win.left(), y), mh, &positions, decimals as usize, m.is_none());
         if !unit.is_empty() {
             p.text(pos2(mwin.right() + mh * 0.18, mwin.center().y), Align2::LEFT_CENTER, unit, FontId::proportional(mh * 0.5), ink);
@@ -2684,8 +2823,27 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
             });
             ui.end_row();
             ui.label("Disc");
-            ui.checkbox(&mut c.show_disc, "Spinning disc and power (estimated from how fast the total rises)");
+            ui.checkbox(&mut c.show_disc, "Spinning disc and power");
             ui.end_row();
+            text_row(
+                ui,
+                "Power JSON path",
+                &mut c.power_json_path,
+                "optional: field with the actual power in the same message, e.g. power",
+            );
+            if c.power_json_path.trim().is_empty() {
+                ui.label("");
+                ui.label(RichText::new("Without it, the power is estimated from how fast the total rises.").size(11.0).weak());
+                ui.end_row();
+            } else {
+                text_row(ui, "Power unit", &mut c.power_unit, "W (or kW, MW)");
+            }
+            multi_row(
+                ui,
+                "Extra readings",
+                &mut c.extra_fields,
+                "optional, fields of the same message, one per line:\nvolts=V\ncurrent=A\nfreq=Hz\npf=PF {value}",
+            );
             ui.label("This month");
             ui.checkbox(&mut c.show_month, "Show this month's total");
             ui.end_row();
@@ -2873,6 +3031,21 @@ mod tests {
         let b = st.month_base.clone().unwrap();
         assert!(b.exact && b.value == 150.0 && b.month.ends_with("-12"));
         assert_eq!(st.month_total(&c), Some(10.0));
+        // A measured power field wins over the estimate.
+        c.json_path = "total".into();
+        c.power_json_path = "power".into();
+        st.on_message(&c, "t", br#"{"total": 161, "power": 1830}"#, t(2026, 12, 2) + 10.0);
+        assert_eq!(st.power_reading(&c, t(2026, 12, 2) + 11.0), Some((1830.0, "W".to_string())));
+        st.on_message(&c, "t", br#"{"power": 950}"#, t(2026, 12, 2) + 20.0);
+        assert_eq!(st.power_reading(&c, t(2026, 12, 2) + 21.0).unwrap().0, 950.0);
+        assert!((disc_speed("W", 1000.0) - 0.6).abs() < 1e-9);
+        c.extra_fields = "volts=V\n current = A \n\npf=PF {value}\nmissing=x".into();
+        st.on_message(&c, "t", br#"{"total": 162, "volts": 230.4, "current": 7.95, "pf": 0.98}"#, t(2026, 12, 2) + 30.0);
+        let shown: Vec<String> = st.extras.iter().flatten().cloned().collect();
+        assert_eq!(shown, ["230.4 V", "7.95 A", "PF 0.98"]);
+        c.extra_fields.clear();
+        c.json_path.clear();
+        c.power_json_path.clear();
         // After a restart the saved base is used.
         c.month_base = Some(b);
         let mut st2 = WState::default();

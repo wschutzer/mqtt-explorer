@@ -31,6 +31,8 @@ pub struct Config {
     pub split: f32,
     /// Tab shown at start: "explorer" or "dashboard".
     pub last_tab: String,
+    /// "smooth", "economy" or "off".
+    pub animations: String,
 }
 
 impl Default for Config {
@@ -54,6 +56,7 @@ impl Default for Config {
             zoom: 1.0,
             split: 0.55,
             last_tab: "explorer".into(),
+            animations: "economy".into(),
         }
     }
 }

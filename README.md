@@ -79,7 +79,16 @@ On an empty dashboard, **Add example widgets** creates a demo on `demo/…` topi
 The energy meter shows a total such as a smart meter's kWh reading, on rolling number drums like an old electricity meter.
 Its digit count, red decimal drums and unit are configurable.
 
-* **Disc:** a spinning disc whose speed follows the current power. The power is estimated from how fast the total rises, and is also shown as text (kWh gives kW, Wh gives W).
+* **Disc:** a spinning disc whose speed follows the current power, which is also shown as text.
+  * If the message carries the actual power, set **Power JSON path** (e.g. `power`) and its unit (W, kW or MW).
+  * Otherwise the power is estimated from how fast the total rises (kWh gives kW, Wh gives W) and shown with "≈".
+* **Extra readings:** other fields of the same message, shown on a strip under the disc. One per line, `field=unit` or `field=text with {value}`, for example:
+  ```
+  volts=V
+  current=A
+  freq=Hz
+  pf=PF {value}
+  ```
 * **This month:** a second, smaller counter.
   * With a **month topic**, and optionally a JSON path, it shows that value.
   * Without one, it counts from the total at the start of the month, which is saved in the settings.
@@ -184,6 +193,10 @@ The settings file is `~/.config/mqtt-explorer/config.json`. It holds connection,
 On first start, the settings of the Python version (`~/.config/mqtt_explorer.json`) are imported.
 
 * Broker settings are on the **Connection** tab; the dot at the right of the tab row shows the connection state, and clicking it opens that tab.
+* **Animations** (Connection tab, under Appearance): Smooth, Economy (the default) or Off.
+  * Every redraw costs CPU twice: the program draws the frame on the GPU, and on a Raspberry Pi 3 the desktop's software compositor then copies the whole window.
+  * Measured on a Pi 3 with three spinning meter discs: Smooth uses about one core, Economy about a third, and Off nothing between messages.
+  * The program only redraws when something changed. Incoming messages refresh the window at most 20 (Economy: 10) times a second, and animations stop while a widget is scrolled out of view or the window is minimized.
 * The password is stored only if **Remember password** is ticked. The file is created with mode 0600.
 * TLS checks the server against the system CA certificates. For a broker with a self-generated certificate, tick **Accept self-signed certificate**, which appears when TLS is on. The traffic is still encrypted, but the server's identity is not checked, so use this only on a network you trust.
 * Ctrl + / Ctrl − zooms the interface. The zoom level is saved.
