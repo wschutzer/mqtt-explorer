@@ -10,6 +10,8 @@ use egui::{
     Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, UiBuilder,
 };
 use serde::{Deserialize, Serialize};
+
+mod inputs;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
@@ -40,13 +42,29 @@ pub enum Kind {
     Log,
     Energy,
     Light,
+    Knob,
+    ArcSlider,
+    Range,
+    Stepper,
+    Checkbox,
+    Joystick,
+    Date,
+    Time,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 19] = [
+    pub const ALL: [Kind; 27] = [
         Kind::Button,
         Kind::Switch,
+        Kind::Checkbox,
         Kind::Slider,
+        Kind::Knob,
+        Kind::ArcSlider,
+        Kind::Range,
+        Kind::Stepper,
+        Kind::Joystick,
+        Kind::Date,
+        Kind::Time,
         Kind::Text,
         Kind::Gauge,
         Kind::Thermometer,
@@ -86,25 +104,49 @@ impl Kind {
             Kind::Log => "Message log",
             Kind::Energy => "Energy meter (kWh counter)",
             Kind::Light => "Light meter (lux, logarithmic)",
+            Kind::Knob => "Knob",
+            Kind::ArcSlider => "Circular slider",
+            Kind::Range => "Range (two handles)",
+            Kind::Stepper => "Number stepper (\u{2212} / +)",
+            Kind::Checkbox => "Checkbox",
+            Kind::Joystick => "Joystick",
+            Kind::Date => "Date picker",
+            Kind::Time => "Time picker",
         }
     }
 
     pub fn publishes(self) -> bool {
         matches!(
             self,
-            Kind::Button | Kind::Switch | Kind::Slider | Kind::TextInput | Kind::Combo | Kind::Radio | Kind::Color
+            Kind::Button
+                | Kind::Switch
+                | Kind::Slider
+                | Kind::TextInput
+                | Kind::Combo
+                | Kind::Radio
+                | Kind::Color
+                | Kind::Knob
+                | Kind::ArcSlider
+                | Kind::Range
+                | Kind::Stepper
+                | Kind::Checkbox
+                | Kind::Joystick
+                | Kind::Date
+                | Kind::Time
         )
     }
 
     pub fn subscribes(self) -> bool {
-        !matches!(self, Kind::Button | Kind::TextInput)
+        !matches!(self, Kind::Button | Kind::TextInput | Kind::Joystick)
     }
 
     fn default_size(self) -> (u32, u32) {
         match self {
             Kind::Chart | Kind::Log | Kind::Energy => (2, 2),
             Kind::Gauge | Kind::Thermometer | Kind::Meter => (1, 2),
-            Kind::Radio | Kind::TextInput | Kind::Light => (2, 1),
+            Kind::Radio | Kind::TextInput | Kind::Light | Kind::Range => (2, 1),
+            Kind::Joystick => (2, 2),
+            Kind::ArcSlider | Kind::Knob => (1, 2),
             _ => (1, 1),
         }
     }
@@ -222,6 +264,25 @@ pub struct WidgetCfg {
     pub show_minmax: bool,
     /// Gauge: marker and wedge pointing at the value.
     pub pointer: bool,
+    /// Push button: a symbol shown instead of (or above) the caption.
+    pub icon: String,
+    /// Circular slider: where the arc starts (degrees, 0 = right, clockwise) and how far it runs.
+    pub arc_start: f64,
+    pub arc_sweep: f64,
+    /// Joystick: "xy", "x" or "y"; send interval while held.
+    pub axes: String,
+    pub interval_ms: u32,
+    /// Date picker: earliest / latest year offered (0 = no limit).
+    pub year_min: i32,
+    pub year_max: i32,
+    /// Time picker: minute step.
+    pub minute_step: u32,
+    /// Text input: hide what is typed, a clear button, and a length limit (0 = none).
+    pub password: bool,
+    pub clear_button: bool,
+    pub max_len: u32,
+    /// Multi-choice: a list of radio buttons instead of segmented buttons.
+    pub radio_list: bool,
     /// Thermometer (and future widgets): vintage look instead of the flat one.
     pub classic: bool,
     /// Classic thermometer: °F scale on the right (values are in °C).
@@ -304,6 +365,18 @@ impl Default for WidgetCfg {
             peak_hold: true,
             show_minmax: false,
             pointer: true,
+            icon: String::new(),
+            arc_start: 135.0,
+            arc_sweep: 270.0,
+            axes: "xy".into(),
+            interval_ms: 200,
+            year_min: 0,
+            year_max: 0,
+            minute_step: 5,
+            password: false,
+            clear_button: false,
+            max_len: 0,
+            radio_list: false,
             classic: false,
             fahrenheit_scale: false,
             log_scale: false,
@@ -360,6 +433,36 @@ impl WidgetCfg {
                 c.max = 10.0;
                 c.decimals = 2;
             }
+            Kind::Knob | Kind::ArcSlider => {
+                c.title = if kind == Kind::Knob { "Volume".into() } else { "Brightness".into() };
+                c.decimals = 0;
+            }
+            Kind::Stepper => {
+                c.title = "Setpoint".into();
+                c.min = 5.0;
+                c.max = 30.0;
+                c.step = 0.5;
+                c.decimals = 1;
+                c.unit = "\u{b0}C".into();
+            }
+            Kind::Range => {
+                c.title = "Comfort band".into();
+                c.min = 10.0;
+                c.max = 30.0;
+                c.step = 0.5;
+                c.decimals = 1;
+                c.pub_template = "{lo},{hi}".into();
+            }
+            Kind::Checkbox => {
+                c.label = "Enabled".into();
+            }
+            Kind::Joystick => {
+                c.title = "Pan / tilt".into();
+                c.decimals = 2;
+                c.pub_template = r#"{"x":{x},"y":{y}}"#.into();
+            }
+            Kind::Date => c.title = "Date".into(),
+            Kind::Time => c.title = "Alarm time".into(),
             Kind::Light => {
                 c.title = "Light".into();
                 c.unit = "lx".into();
@@ -572,6 +675,17 @@ pub fn sample_widgets(next_id: &mut u64) -> Vec<WidgetCfg> {
 pub struct WState {
     pub value: Option<String>,
     pub last_ts: f64,
+    /// Range: the two values, initialised, and the handle being dragged.
+    range: (f64, f64),
+    range_init: bool,
+    range_drag: Option<u8>,
+    /// Joystick position (-1..1, y up) and what/when it last sent.
+    joy: (f32, f32),
+    joy_sent: Option<(f32, f32)>,
+    joy_last: f64,
+    /// Date / time pickers.
+    date: Option<chrono::NaiveDate>,
+    time: Option<(u32, u32)>,
     slider: f64,
     slider_init: bool,
     slider_active: bool,
@@ -660,7 +774,26 @@ impl WState {
                     }
                 }
             }
-            Kind::Switch => self.switch_on = cfg.state_of(&val).or(self.switch_on),
+            Kind::Switch | Kind::Checkbox => self.switch_on = cfg.state_of(&val).or(self.switch_on),
+            Kind::Range => {
+                if self.range_drag.is_none() {
+                    let nums = inputs::numbers_in(&val);
+                    if nums.len() >= 2 {
+                        self.range = (nums[0].min(nums[1]), nums[0].max(nums[1]));
+                        self.range_init = true;
+                    }
+                }
+            }
+            Kind::Date => {
+                if let Ok(d) = chrono::NaiveDate::parse_from_str(val.trim().get(..10).unwrap_or(""), "%Y-%m-%d") {
+                    self.date = Some(d);
+                }
+            }
+            Kind::Time => {
+                if let Some(t) = inputs::parse_hm(&val) {
+                    self.time = Some(t);
+                }
+            }
             Kind::Meter | Kind::Digital | Kind::BarMeter => {
                 if let Some(v) = parse_number(&val) {
                     self.vmin = Some(self.vmin.map_or(v, |m| m.min(v)));
@@ -676,7 +809,7 @@ impl WState {
                     self.energy_reading(cfg, v, ts);
                 }
             }
-            Kind::Slider => {
+            Kind::Slider | Kind::Knob | Kind::ArcSlider | Kind::Stepper => {
                 if !self.slider_active {
                     if let Some(n) = parse_number(&val) {
                         self.slider = n;
@@ -1392,6 +1525,17 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
     ui.visuals_mut().selection.bg_fill = accent;
 
     match cfg.kind {
+        Kind::Knob => inputs::knob(ui, cfg, st, out, accent),
+        Kind::ArcSlider => inputs::arc_slider(ui, cfg, st, out, accent),
+        Kind::Range => inputs::range(ui, cfg, st, out, accent),
+        Kind::Stepper => inputs::stepper(ui, cfg, st, out, accent),
+        Kind::Checkbox => inputs::checkbox(ui, cfg, st, out, accent),
+        Kind::Joystick => inputs::joystick(ui, cfg, st, out, accent, now),
+        Kind::Date => inputs::date(ui, cfg, st, out),
+        Kind::Time => inputs::time(ui, cfg, st, out),
+
+        Kind::Button if !cfg.icon.trim().is_empty() => inputs::icon_button(ui, cfg, st, out, accent),
+
         Kind::Button => {
             let caption = if cfg.label.is_empty() { "Press" } else { cfg.label.as_str() };
             let fill = if st.pressed { accent.gamma_multiply(0.6) } else { accent };
@@ -1611,8 +1755,16 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
         Kind::TextInput => {
             center_v(ui, 30.0);
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 64.0).max(40.0);
-                let te = ui.add(TextEdit::singleline(&mut st.input).desired_width(w).hint_text("text to send"));
+                let extra = if cfg.clear_button { 28.0 } else { 0.0 };
+                let w = (ui.available_width() - 64.0 - extra).max(40.0);
+                let mut te = TextEdit::singleline(&mut st.input).desired_width(w).hint_text("text to send").password(cfg.password);
+                if cfg.max_len > 0 {
+                    te = te.char_limit(cfg.max_len as usize);
+                }
+                let te = ui.add(te);
+                if cfg.clear_button && ui.small_button("\u{d7}").on_hover_text("Clear").clicked() {
+                    st.input.clear();
+                }
                 let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if ui.button("Send").clicked() || enter {
                     send_value(cfg, &st.input, out);
@@ -1649,6 +1801,8 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
                 st.value = Some(p);
             }
         }
+
+        Kind::Radio if cfg.radio_list => inputs::radio_list(ui, cfg, st, out),
 
         Kind::Radio => {
             let opts = parse_pairs(&cfg.options);
@@ -3147,8 +3301,12 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
     ui.end_row();
 
     match c.kind {
+        Kind::Knob | Kind::ArcSlider | Kind::Range | Kind::Stepper | Kind::Checkbox | Kind::Joystick | Kind::Date | Kind::Time => {
+            inputs::editor_rows(ui, c);
+        }
         Kind::Button => {
             text_row(ui, "Caption", &mut c.label, "text on the button");
+            inputs::icon_row(ui, &mut c.icon);
             text_row(ui, "Payload", &mut c.on_payload, "sent when clicked");
             ui.label("Momentary");
             ui.checkbox(&mut c.momentary, "send a second payload on release");
@@ -3372,9 +3530,26 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
         }
         Kind::TextInput => {
             text_row(ui, "Send template", &mut c.pub_template, "{value} or e.g. {\"text\":\"{value}\"}");
+            ui.label("Options");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut c.password, "Hide text (password)");
+                ui.checkbox(&mut c.clear_button, "Clear button");
+                ui.add(egui::DragValue::new(&mut c.max_len).range(0..=10_000).prefix("max length "));
+                ui.label(RichText::new("0 = no limit").weak());
+            });
+            ui.end_row();
         }
         Kind::Combo | Kind::Radio => {
             multi_row(ui, "Choices", &mut c.options, "label=payload, one per line\nLow=1\nHigh=2");
+            if c.kind == Kind::Radio {
+                ui.label("Style");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut c.radio_list, false, "Segmented buttons");
+                    ui.radio_value(&mut c.radio_list, true, "Radio list");
+                    ui.add_enabled(c.radio_list, egui::Checkbox::new(&mut c.vertical, "Vertical"));
+                });
+                ui.end_row();
+            }
         }
         Kind::Color => {
             ui.label("Color format");

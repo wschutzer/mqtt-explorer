@@ -18,9 +18,17 @@ It is a single binary with no Python, no GTK, and no web runtime.
 
 | Widget | Listens to | Sends |
 |---|---|---|
-| Push button | – | a payload on click. In momentary mode it sends one payload on press and another on release. |
+| Push button | – | a payload on click. In momentary mode it sends one payload on press and another on release. With an icon chosen it becomes a round icon button with the caption below. |
+| Checkbox | like the switch | like the switch (its own payloads for ticked and cleared) |
 | Switch | the state topic, matched against its "on" and "off" state values (`ON`/`OFF` by default; after the JSON path, if set) | its own "send when on/off" payloads, verbatim and in any format (for example `1`, `set light on`, `{"power":true}`); empty means the state value is sent |
 | Slider (scale) | a number | the value (horizontal or vertical, min/max/step). It sends on release, or continuously while dragging. |
+| Knob | a number | the value; turn it by dragging up/down or with the mouse wheel |
+| Circular slider | a number | the value; the arc's start angle and length are configurable |
+| Range (two handles) | the first two numbers of the message | both ends through a template such as `{lo},{hi}` or `{"min":{lo},"max":{hi}}` |
+| Number stepper | a number | the value after each − / + press (min/max/step) |
+| Joystick | – | the stick position, x and y from −1 to 1 (or one axis only), through a template like `{"x":{x},"y":{y}}`, at most once per interval while held; releasing sends 0, 0 |
+| Date picker | `yyyy-mm-dd` | the chosen date as `yyyy-mm-dd`; the years offered can be limited |
+| Time picker | `HH:MM` (also inside JSON) | the chosen time as `HH:MM`, minutes in a configurable step |
 | Text / value | anything | – (format template like `{value} °C`, decimals, value names `1=Open`) |
 | Gauge | a number | – (240° arc, min/max; optional numbered tick marks with minor ticks; optional cold→hot colors from blue to red; a pointer marks the value) |
 | Thermometer | a number | – (tube with a colored column and a scale; defaults to −10…40 °C with cold→hot colors. **Classic** style: ivory plate in a brass rim with red spirit, optionally with a second °F scale) |
@@ -31,9 +39,9 @@ It is a single binary with no Python, no GTK, and no web runtime.
 | Light meter (lux) | a light level | – (logarithmic scale from night to sunlight, with a pointer and a description such as "Office lighting"; the levels are editable) |
 | Progress bar | a number | – |
 | LED indicator | on/off payloads | – |
-| Text input | – | the typed text (through a template) |
+| Text input | – | the typed text (through a template). Options: hide the text (passwords), a clear button, a maximum length. |
 | Combo box | the current choice | the payload of the chosen `label=payload` entry |
-| Multi-choice buttons | the current choice | the payload of the clicked button |
+| Multi-choice | the current choice | the payload of the clicked choice; shown as segmented buttons or as a radio list (horizontal or vertical) |
 | Color picker | `#rrggbb`, `r,g,b` or `{"r":..}` | the color in the chosen format |
 | Line chart | numbers | – (keeps N points, auto or fixed Y axis) |
 | Message log | any topic, wildcards allowed | – |
