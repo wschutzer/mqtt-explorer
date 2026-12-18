@@ -125,6 +125,19 @@ On another terminal, **Load from MQTT…** subscribes to a filter (default `mqtt
 * With **Follow** ticked, the dashboard replaces itself whenever a new version is published on its topic.
 * Dashboards that contain scripts are marked. Scripts can publish to any topic, so only load dashboards from sources you trust.
 
+## Download (64-bit ARM)
+
+The [Releases](https://github.com/wschutzer/mqtt-explorer/releases) page has a prebuilt binary for 64-bit ARM Linux (aarch64): a Raspberry Pi 3, 4 or 5 running a 64-bit OS, and similar boards.
+It needs glibc 2.30 or newer: Raspberry Pi OS / Debian 11 or later, Ubuntu 20.04 or later.
+
+```sh
+tar xzf mqtt-explorer-*-aarch64-linux.tar.gz
+cd mqtt-explorer-*-aarch64-linux
+./install.sh             # installs to ~/.local/bin and adds a menu entry
+```
+
+For other machines, build from source as below.
+
 ## Build and install
 
 You need Rust (https://rustup.rs) and a C compiler (`build-essential`).
@@ -150,6 +163,7 @@ The binary depends only on glibc. Everything else is loaded at run time if prese
 It therefore runs on Debian/Raspberry Pi OS, Ubuntu, Fedora, Arch, openSUSE and others, under X11 or Wayland.
 A binary runs on distributions whose glibc is the same as or newer than the build machine's.
 Build on the oldest distribution you want to support, or build on each one.
+The release binaries are built with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) against an old glibc, for example `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31`.
 To build for x86-64, run the same commands on an x86-64 machine.
 
 ## Settings

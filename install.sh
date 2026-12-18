@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build and install MQTT Explorer for the current user (or system-wide with --system).
+# Build (or, from a release archive, just install) MQTT Explorer for the current
+# user, or system-wide with --system.
 #   ./install.sh            -> ~/.local/bin, ~/.local/share/applications
 #   sudo ./install.sh --system -> /usr/local/...
 #   ./install.sh --uninstall [--system]
@@ -23,15 +24,21 @@ if [ "$UNINSTALL" = 1 ]; then
   exit 0
 fi
 
-if [ ! -x target/release/mqtt-explorer ] || [ -n "$(find src Cargo.toml -newer target/release/mqtt-explorer 2>/dev/null)" ]; then
+# A release archive carries a prebuilt binary next to this script.
+if [ -x ./mqtt-explorer ] && [ ! -d src ]; then
+  EXE=./mqtt-explorer
+elif [ ! -x target/release/mqtt-explorer ] || [ -n "$(find src Cargo.toml -newer target/release/mqtt-explorer 2>/dev/null)" ]; then
+  EXE=target/release/mqtt-explorer
   CARGO=${CARGO:-$(command -v cargo || echo "$HOME/.cargo/bin/cargo")}
   [ -x "$CARGO" ] || { echo "cargo not found - install Rust from https://rustup.rs" >&2; exit 1; }
   # Few parallel jobs keep small boards (Raspberry Pi) from running out of memory.
   JOBS=${JOBS:-$(( $(nproc) > 2 ? 2 : $(nproc) ))}
   "$CARGO" build --release --locked -j "$JOBS"
+else
+  EXE=target/release/mqtt-explorer
 fi
 
-install -Dm755 target/release/mqtt-explorer "$BIN/mqtt-explorer"
+install -Dm755 "$EXE" "$BIN/mqtt-explorer"
 install -Dm644 packaging/mqtt-explorer.desktop "$APPS/mqtt-explorer.desktop"
 install -Dm644 packaging/mqtt-explorer.svg "$ICONS/mqtt-explorer.svg"
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$APPS" 2>/dev/null || true
