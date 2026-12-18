@@ -207,4 +207,16 @@ mod tests {
         assert!(t.add("c", msg(), 3).is_none());
         assert!(t.add("a/y", msg(), 3).is_some());
     }
+
+    #[test]
+    fn digits_and_symbols_are_distinct() {
+        let mut t = TopicTree::default();
+        for topic in ["lights/backyard1", "lights/backyard2", "lights/backyard", "lights/back-yard", "lights/back_yard", "lights/back yard"] {
+            t.add(topic, msg(), 100);
+        }
+        assert_eq!(t.topic_count, 6);
+        let names: Vec<_> = t.rows().to_vec().into_iter().map(|i| t.nodes[i].name.clone()).collect();
+        eprintln!("{names:?}");
+        assert_eq!(names.len(), 7);
+    }
 }

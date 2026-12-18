@@ -145,6 +145,10 @@ pub struct WidgetCfg {
     pub label: String,
     pub on_payload: String,
     pub off_payload: String,
+    /// Switch: what to send for on / off (empty = the same as the state values).
+    /// Sent verbatim, may contain `{value}` = the state value.
+    pub send_on: String,
+    pub send_off: String,
     /// Button: send `on_payload` when pressed and `off_payload` when released.
     pub momentary: bool,
     pub min: f64,
@@ -215,6 +219,8 @@ impl Default for WidgetCfg {
             label: "Press".into(),
             on_payload: "ON".into(),
             off_payload: "OFF".into(),
+            send_on: String::new(),
+            send_off: String::new(),
             momentary: false,
             min: 0.0,
             max: 100.0,
@@ -339,6 +345,16 @@ impl WidgetCfg {
             shown
         } else {
             self.format.replace("{value}", &shown)
+        }
+    }
+
+    /// Switch: the payload to send for a new state.
+    fn switch_payload(&self, on: bool) -> String {
+        let (send, state) = if on { (&self.send_on, &self.on_payload) } else { (&self.send_off, &self.off_payload) };
+        if send.is_empty() {
+            state.clone()
+        } else {
+            send.replace("{value}", state.trim())
         }
     }
 
@@ -1113,7 +1129,7 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
             if resp.clicked() {
                 let new = !on;
                 st.switch_on = Some(new);
-                send_raw(cfg, if new { &cfg.on_payload } else { &cfg.off_payload }, out);
+                send_raw(cfg, &cfg.switch_payload(new), out);
             }
             let text = match st.switch_on {
                 Some(true) => cfg.present(&cfg.on_payload),
@@ -2175,8 +2191,21 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
             }
         }
         Kind::Switch | Kind::Led => {
-            text_row(ui, "On payload", &mut c.on_payload, "ON");
-            text_row(ui, "Off payload", &mut c.off_payload, "OFF");
+            let (on_name, off_name) =
+                if c.kind == Kind::Switch { ("State \u{201c}on\u{201d}", "State \u{201c}off\u{201d}") } else { ("On payload", "Off payload") };
+            text_row(ui, on_name, &mut c.on_payload, "ON  (received value meaning on)");
+            text_row(ui, off_name, &mut c.off_payload, "OFF  (received value meaning off)");
+            if c.kind == Kind::Switch {
+                multi_row(ui, "Send when on", &mut c.send_on, "empty = the state value; any text, e.g.\n1  or  set light on  or  {\"power\":true}");
+                multi_row(ui, "Send when off", &mut c.send_off, "empty = the state value");
+                ui.label("");
+                ui.label(
+                    RichText::new("Sent exactly as typed. The state values are matched against what arrives on the state topic (after the JSON path, if set).")
+                        .size(11.0)
+                        .weak(),
+                );
+                ui.end_row();
+            }
             if c.kind == Kind::Led {
                 multi_row(ui, "Value names", &mut c.mapping, "received=shown, e.g.\nON=Running\nOFF=Stopped");
             }
@@ -2336,6 +2365,20 @@ fn display_rows(ui: &mut egui::Ui, c: &mut WidgetCfg) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_payloads() {
+        let mut c = WidgetCfg::new(Kind::Switch, 1);
+        assert_eq!(c.switch_payload(true), "ON");
+        c.on_payload = "1".into();
+        c.off_payload = "0".into();
+        c.send_on = "set light on".into();
+        c.send_off = "cmd={value}".into();
+        assert_eq!(c.switch_payload(true), "set light on");
+        assert_eq!(c.switch_payload(false), "cmd=0");
+        assert_eq!(c.state_of(" 1 "), Some(true));
+        assert_eq!(c.state_of("0"), Some(false));
+    }
 
     #[test]
     fn zones() {

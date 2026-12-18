@@ -19,7 +19,7 @@ It is a single binary with no Python, no GTK, and no web runtime.
 | Widget | Listens to | Sends |
 |---|---|---|
 | Push button | – | a payload on click. In momentary mode it sends one payload on press and another on release. |
-| Switch | the state topic (shows ON/OFF) | the on or off payload |
+| Switch | the state topic, matched against its "on" and "off" state values (`ON`/`OFF` by default; after the JSON path, if set) | its own "send when on/off" payloads, verbatim and in any format (for example `1`, `set light on`, `{"power":true}`); empty means the state value is sent |
 | Slider (scale) | a number | the value (horizontal or vertical, min/max/step). It sends on release, or continuously while dragging. |
 | Text / value | anything | – (format template like `{value} °C`, decimals, value names `1=Open`) |
 | Gauge | a number | – (240° arc, min/max; optional numbered tick marks with minor ticks; optional cold→hot colors from blue to red) |
