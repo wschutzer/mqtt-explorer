@@ -35,7 +35,7 @@ It is a single binary with no Python, no GTK, and no web runtime.
 | Analog meter (V/A) | a number | – (moving-coil panel meter: cream dial, unit on the face, smoothly moving needle, colored zone bands; ranges that cross zero get a bold zero mark and the needle rests there) |
 | Digital readout (LCD) | a number | – (7-segment multimeter display; optional min/max since start) |
 | LED bar meter | a number | – (green/yellow/red segments, horizontal or vertical, 3-second peak hold, optional logarithmic scale) |
-| Energy meter (kWh counter) | an ever-increasing total, e.g. kWh | – (classic rolling digit drums with red decimal drums; an optional spinning disc and power readout estimated from how fast the total rises; an optional monthly total) |
+| Energy meter (kWh counter) | an ever-increasing total, e.g. kWh | – (classic rolling digit drums with red decimal drums; an optional spinning disc and power readout estimated from how fast the total rises; an optional monthly total; optional bars of the use per day or per month, which switch with a click) |
 | Light meter (lux) | a light level | – (logarithmic scale from night to sunlight, with a pointer and a description such as "Office lighting"; the levels are editable) |
 | Progress bar | a number | – |
 | LED indicator | on/off payloads | – |
@@ -43,7 +43,7 @@ It is a single binary with no Python, no GTK, and no web runtime.
 | Combo box | the current choice | the payload of the chosen `label=payload` entry |
 | Multi-choice | the current choice | the payload of the clicked choice; shown as segmented buttons or as a radio list (horizontal or vertical) |
 | Color picker | `#rrggbb`, `r,g,b` or `{"r":..}` | the color in the chosen format |
-| Line chart | numbers | – (keeps N points, auto or fixed Y axis) |
+| Chart | numbers: one series, one per topic (with wildcards), one per number field of a JSON object, or the JSON paths you list as `Label=path[=color]` | – (line, area, bars over time, bars of the latest value of each series, or pie; legend, axis titles, a time window, hover values; points can be kept on disk across restarts) |
 | Message log | any topic, wildcards allowed | – |
 | Clock | – | – (digital or analog, 12/24 h, seconds, date; local time or a fixed offset such as `+05:30`) |
 | Alarm banner | a value, or any field of the message | – (a red banner with a message while a rule such as `> 30`, `== ALARM` or `pf < 0.9` holds, optionally flashing; otherwise "All clear") |
@@ -224,6 +224,7 @@ On first start, the settings of the Python version (`~/.config/mqtt_explorer.jso
 * The password is stored only if **Remember password** is ticked. The file is created with mode 0600.
 * TLS checks the server against the system CA certificates. For a broker with a self-generated certificate, tick **Accept self-signed certificate**, which appears when TLS is on. The traffic is still encrypted, but the server's identity is not checked, so use this only on a network you trust.
 * Ctrl + / Ctrl − zooms the interface. The zoom level is saved.
+* Chart points (when **Keep history across restarts** is ticked) and the energy meter's daily readings are kept in `~/.local/share/mqtt-explorer/history/`, one small file per widget. They are written every two minutes and when the window is closed, so a power cut loses at most the last two minutes. **Clear history** in the widget editor forgets them; deleting the widget removes its file.
 
 ## Limits
 

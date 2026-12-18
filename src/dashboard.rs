@@ -11,7 +11,9 @@ use egui::{
 };
 use serde::{Deserialize, Serialize};
 
+mod chart;
 mod display;
+pub use chart::{clear as clear_history, ensure_loaded as ensure_history, save_dirty as save_history};
 mod inputs;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
@@ -174,7 +176,7 @@ impl Kind {
             Kind::Combo => "Combo box",
             Kind::Radio => "Multi-choice buttons",
             Kind::Color => "Color picker",
-            Kind::Chart => "Line chart",
+            Kind::Chart => "Chart (line, area, bars, pie)",
             Kind::Log => "Message log",
             Kind::Energy => "Energy meter (kWh counter)",
             Kind::Light => "Light meter (lux, logarithmic)",
@@ -401,6 +403,18 @@ pub struct WidgetCfg {
     pub header: bool,
     pub striped: bool,
     pub max_rows: u32,
+    /// Chart: line, area, bars, latest, pie.
+    pub chart_type: String,
+    /// Chart: `Label=path[=color]` lines.
+    pub series: String,
+    pub legend: bool,
+    pub x_title: String,
+    pub y_title: String,
+    /// Chart: keep the points on disk; show only the last minutes (0 = all).
+    pub persist: bool,
+    pub span_min: u32,
+    /// Energy meter: "", "days" or "months" bars below the counter.
+    pub energy_bars: String,
     /// Thermometer (and future widgets): vintage look instead of the flat one.
     pub classic: bool,
     /// Classic thermometer: °F scale on the right (values are in °C).
@@ -511,6 +525,14 @@ impl Default for WidgetCfg {
             header: true,
             striped: true,
             max_rows: 0,
+            chart_type: "line".into(),
+            series: String::new(),
+            legend: true,
+            x_title: String::new(),
+            y_title: String::new(),
+            persist: true,
+            span_min: 0,
+            energy_bars: String::new(),
             classic: false,
             fahrenheit_scale: false,
             log_scale: false,
@@ -886,7 +908,13 @@ pub struct WState {
     slider_active: bool,
     switch_on: Option<bool>,
     input: String,
-    series: VecDeque<(f64, f64)>,
+    chart: Vec<chart::SeriesData>,
+    /// History file read; something new to write.
+    hist_loaded: bool,
+    hist_dirty: bool,
+    /// Energy: first and last reading of each day; bars showing months.
+    energy_days: std::collections::BTreeMap<String, (f64, f64)>,
+    energy_months: Option<bool>,
     log: VecDeque<String>,
     color: [u8; 3],
     color_pending: bool,
@@ -984,14 +1012,7 @@ impl WState {
                     self.log.pop_front();
                 }
             }
-            Kind::Chart => {
-                if let Some(n) = parse_number(&val) {
-                    self.series.push_back((ts, n));
-                    while self.series.len() > keep {
-                        self.series.pop_front();
-                    }
-                }
-            }
+            Kind::Chart => self.chart_message(cfg, topic, &raw, &val, ts),
             Kind::Switch | Kind::Checkbox => self.switch_on = cfg.state_of(&val).or(self.switch_on),
             Kind::Table => self.table = display::table_from_json(&val, &cfg.columns, cfg.decimals),
             Kind::Timeline => {
@@ -1070,6 +1091,7 @@ impl WState {
 
 impl WState {
     fn energy_reading(&mut self, cfg: &WidgetCfg, v: f64, ts: f64) {
+        self.energy_day_reading(v, ts);
         // Rolling drums: start from what is shown now.
         let target = snap_down(v, cfg.decimals.clamp(0, 4) as u32);
         let shown = self.odo.map(|o| odo_value(o, ts)).unwrap_or(target);
@@ -1724,6 +1746,7 @@ fn grid(
         if let Some(id) = del_req {
             dash.widgets.retain(|w| w.id != id);
             states.remove(&id);
+            chart::clear(id, None);
             out.push(DashAction::SubsChanged);
             out.push(DashAction::Changed);
         }
@@ -1758,6 +1781,7 @@ fn center_v(ui: &mut egui::Ui, h: f32) {
 /// The inside of a widget card.
 fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashAction>, now: f64) {
     let accent = st.disp_color.unwrap_or_else(|| cfg.accent());
+    chart::ensure_loaded(cfg, st);
     if cfg.kind == Kind::Divider {
         display::divider(ui, cfg, accent);
         return;
@@ -1919,7 +1943,13 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
         }
 
         Kind::Energy => {
-            let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            let (mut r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            if !cfg.energy_bars.is_empty() && r.height() > 140.0 {
+                let bars_h = (r.height() * 0.36).clamp(56.0, 130.0);
+                let bars = Rect::from_min_max(pos2(r.left(), r.bottom() - bars_h), r.max);
+                r.max.y -= bars_h + 4.0;
+                chart::energy_bars(ui, cfg, st, bars, accent);
+            }
             let shown = st.odo.map(|o| odo_value(o, now));
             if st.odo.is_some_and(|(_, _, t0)| now - t0 < 1.0) {
                 animate_frame(ui, r, 33, 100); // drums rolling: 30 (economy 10) frames a second
@@ -2123,10 +2153,7 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
             ui.label(RichText::new(ColorFormat::Hex.format(st.color)).monospace().size(12.0));
         }
 
-        Kind::Chart => {
-            let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-            draw_chart(&ui.painter_at(r), ui.visuals(), r, cfg, &st.series, accent);
-        }
+        Kind::Chart => chart::draw(ui, cfg, st, accent),
 
         Kind::Log => {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -3295,57 +3322,6 @@ fn draw_thermometer(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCf
     }
 }
 
-fn draw_chart(p: &Painter, vis: &egui::Visuals, r: Rect, cfg: &WidgetCfg, series: &VecDeque<(f64, f64)>, accent: Color32) {
-    let small = FontId::proportional(10.0);
-    if let Some(&(_, v)) = series.back() {
-        p.text(r.right_top(), Align2::RIGHT_TOP, cfg.present(&fmt_num(v, cfg.decimals)), FontId::proportional(16.0), accent);
-    }
-    let plot = Rect::from_min_max(pos2(r.left() + 40.0, r.top() + 22.0), pos2(r.right() - 4.0, r.bottom() - 14.0));
-    if plot.width() < 20.0 || plot.height() < 20.0 {
-        return;
-    }
-    if series.is_empty() {
-        p.text(plot.center(), Align2::CENTER_CENTER, "waiting for numbers\u{2026}", small, vis.weak_text_color());
-        return;
-    }
-    let (mut lo, mut hi) = if cfg.max > cfg.min {
-        (cfg.min, cfg.max)
-    } else {
-        series.iter().fold((f64::MAX, f64::MIN), |(a, b), &(_, v)| (a.min(v), b.max(v)))
-    };
-    if hi - lo < 1e-9 {
-        lo -= 1.0;
-        hi += 1.0;
-    }
-    let t0 = series.front().map(|s| s.0).unwrap_or(0.0);
-    let t1 = series.back().map(|s| s.0).unwrap_or(0.0);
-    let span = (t1 - t0).max(1e-3);
-    let grid = Stroke::new(1.0_f32, vis.weak_text_color().gamma_multiply(0.3));
-    for k in 0..=3 {
-        let f = k as f32 / 3.0;
-        let y = plot.bottom() - plot.height() * f;
-        p.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], grid);
-        let v = lo + (hi - lo) * f as f64;
-        let label = if (hi - lo) >= 10.0 { fmt_num(v, 0) } else { fmt_num(v, 2) };
-        p.text(pos2(plot.left() - 4.0, y), Align2::RIGHT_CENTER, label, small.clone(), vis.weak_text_color());
-    }
-    let pts: Vec<Pos2> = series
-        .iter()
-        .map(|&(t, v)| {
-            let x = plot.left() + ((t - t0) / span) as f32 * plot.width();
-            let fy = ((v - lo) / (hi - lo)).clamp(-0.05, 1.05) as f32;
-            pos2(x, plot.bottom() - fy * plot.height())
-        })
-        .collect();
-    if pts.len() == 1 {
-        p.circle_filled(pts[0], 3.0, accent);
-    } else {
-        p.add(Shape::line(pts, Stroke::new(2.0_f32, accent)));
-    }
-    p.text(plot.left_bottom() + vec2(0.0, 2.0), Align2::LEFT_TOP, fmt_hms(t0), small.clone(), vis.weak_text_color());
-    p.text(plot.right_bottom() + vec2(0.0, 2.0), Align2::RIGHT_TOP, fmt_hms(t1), small, vis.weak_text_color());
-}
-
 // ---------------------------------------------------------------------------
 // Widget editor window
 // ---------------------------------------------------------------------------
@@ -3406,6 +3382,11 @@ pub fn editor_window(ctx: &egui::Context, dui: &mut DashUi, dashboards: &mut [Da
                         if ui.button("Delete widget").clicked() {
                             delete = true;
                         }
+                        if chart::persists(&ed.cfg)
+                            && ui.button("Clear history").on_hover_text("Forget the points / daily readings kept on disk").clicked()
+                        {
+                            chart::clear(ed.cfg.id, states.get_mut(&ed.cfg.id));
+                        }
                     });
                 }
             });
@@ -3444,6 +3425,7 @@ pub fn editor_window(ctx: &egui::Context, dui: &mut DashUi, dashboards: &mut [Da
                 dash.widgets.retain(|w| w.id != ed.cfg.id);
             }
             states.remove(&ed.cfg.id);
+            chart::clear(ed.cfg.id, None);
             out.push(DashAction::SubsChanged);
             out.push(DashAction::Changed);
         }
@@ -3721,6 +3703,18 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
                 &mut c.extra_fields,
                 "optional, fields of the same message, one per line:\nvolts=V\ncurrent=A\nfreq=Hz\npf=PF {value}",
             );
+            ui.label("Use bars");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut c.energy_bars, String::new(), "None");
+                ui.radio_value(&mut c.energy_bars, "days".to_string(), "Per day");
+                ui.radio_value(&mut c.energy_bars, "months".to_string(), "Per month");
+            });
+            ui.end_row();
+            if !c.energy_bars.is_empty() {
+                ui.label("");
+                ui.label(RichText::new("Below the counter (make the widget 3 rows tall). Click them to switch between days and months. Readings are kept on disk.").size(11.0).weak());
+                ui.end_row();
+            }
             ui.label("This month");
             ui.checkbox(&mut c.show_month, "Show this month's total");
             ui.end_row();
@@ -3794,19 +3788,7 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
                 }
             }
         }
-        Kind::Chart => {
-            ui.label("Y axis");
-            ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut c.min).prefix("min ").speed(0.5));
-                ui.add(egui::DragValue::new(&mut c.max).prefix("max ").speed(0.5));
-                ui.label(RichText::new("equal = automatic").weak());
-            });
-            ui.end_row();
-            ui.label("Points kept");
-            ui.add(egui::DragValue::new(&mut c.history).range(2..=5000));
-            ui.end_row();
-            display_rows(ui, c);
-        }
+        Kind::Chart => chart::editor_rows(ui, c),
         Kind::Log => {
             ui.label("Lines kept");
             ui.add(egui::DragValue::new(&mut c.history).range(2..=2000));

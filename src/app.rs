@@ -88,6 +88,7 @@ pub struct App {
 
     dirty: bool,
     last_save: f64,
+    last_history_save: f64,
 }
 
 impl App {
@@ -157,6 +158,7 @@ impl App {
             limit_warned: false,
             dirty: false,
             last_save: now(),
+            last_history_save: now(),
         };
         // Make sure widget ids are unique (hand-edited files, imports).
         let mut seen = std::collections::HashSet::new();
@@ -474,6 +476,7 @@ impl App {
                 let old_ids: Vec<u64> = self.cfg.dashboards[i].widgets.iter().map(|w| w.id).collect();
                 for id in old_ids {
                     self.states.remove(&id);
+                    dashboard::clear_history(id, None);
                 }
                 let mut d = new.clone();
                 self.renumber(&mut d);
@@ -1443,6 +1446,14 @@ impl eframe::App for App {
         if closing || (self.dirty && now() - self.last_save > 2.0) {
             self.save(ctx);
         }
+        // Chart and energy history: every two minutes, and on the way out.
+        if closing || now() - self.last_history_save > 120.0 {
+            let widgets: Vec<&dashboard::WidgetCfg> = self.cfg.dashboards.iter().flat_map(|d| d.widgets.iter()).collect();
+            dashboard::save_history(&widgets, &mut self.states);
+            self.last_history_save = now();
+        }
+        // Wake up for the next history save even when nothing else happens.
+        ctx.request_repaint_after(Duration::from_secs_f64((120.5 - (now() - self.last_history_save)).max(1.0)));
         if self.dirty {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
@@ -1451,6 +1462,7 @@ impl eframe::App for App {
 
 /// Hand a message to a widget, through its "on receive" and "on display" scripts.
 fn deliver(engine: Option<&Engine>, w: &WidgetCfg, st: &mut WState, topic: &str, payload: &[u8], ts: f64) {
+    dashboard::ensure_history(w, st);
     let mut data: Cow<[u8]> = Cow::Borrowed(payload);
     if let Some(e) = engine.filter(|_| !w.on_receive.trim().is_empty()) {
         let mut ev = Event {
