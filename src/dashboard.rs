@@ -3736,6 +3736,11 @@ fn draw_thermometer_classic(p: &Painter, rect: Rect, cfg: &WidgetCfg, val: Optio
     }
 }
 
+/// Label every n-th numbered tick so the labels don't overlap (0 = none fit).
+fn label_stride(spacing: f32, label_w: f32, ticks: u32) -> u32 {
+    [1, 2, 5, 10].into_iter().find(|k| spacing * *k as f32 >= label_w + 4.0 && ticks % k == 0).unwrap_or(0)
+}
+
 /// Widest scale label, for spacing labels along a horizontal scale.
 fn widest_label(p: &Painter, lo: f64, hi: f64, step: f64, font: &FontId) -> f32 {
     [lo, hi, (lo + hi) / 2.0]
@@ -3751,22 +3756,56 @@ fn draw_thermometer_h(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &Widget
     let fill = frac.map(|f| value_color(cfg, f, accent)).unwrap_or(vis.weak_text_color());
 
     let text = val.map(|v| cfg.present(&fmt_num(v, cfg.decimals))).unwrap_or_else(|| "\u{2014}".into());
-    let text_size = (rect.height() * 0.22).clamp(12.0, 26.0);
     let text_color = if frac.is_some() && cfg.gradient { fill } else { vis.strong_text_color() };
-    p.text(pos2(rect.center().x, rect.top()), Align2::CENTER_TOP, text, FontId::proportional(text_size), text_color);
-
-    let area = Rect::from_min_max(pos2(rect.left(), rect.top() + text_size + 6.0), rect.max);
-    if area.height() < 20.0 || area.width() < 60.0 {
+    // Short cards: the value goes to the right of the tube instead of above it.
+    let compact = rect.height() < 80.0;
+    let (area, tube_end) = if compact {
+        let size = (rect.height() * 0.32).clamp(11.0, 20.0);
+        let g = p.layout_no_wrap(text, FontId::proportional(size), text_color);
+        let x = rect.right() - g.size().x - 2.0;
+        p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, text_color);
+        (rect, x - 8.0)
+    } else {
+        let size = (rect.height() * 0.22).clamp(12.0, 26.0);
+        p.text(pos2(rect.center().x, rect.top()), Align2::CENTER_TOP, text, FontId::proportional(size), text_color);
+        (Rect::from_min_max(pos2(rect.left(), rect.top() + size + 6.0), rect.max), rect.right() - 2.0)
+    };
+    if area.height() < 12.0 || tube_end - area.left() < 50.0 {
         return;
     }
-    let ticks = cfg.ticks.min(50);
-    let tube_w = (area.width() * 0.05).clamp(8.0, 18.0).min(area.height() * 0.3);
+    // Biggest tube that fits the height together with the scale under it;
+    // with too little height, the numbers go, then the ticks.
+    let mut ticks = cfg.ticks.min(50);
+    let mut labels = ticks > 0;
+    let need = |tw: f32, ticks: bool, labels: bool| {
+        let font = (tw * 0.75).clamp(8.0, 12.0);
+        2.0 * (tw * 0.95 + 2.5) + if ticks { tw * 0.6 + 3.0 } else { 0.0 } + if labels { font * 1.25 + 2.0 } else { 0.0 }
+    };
+    let max_w = (area.width() * 0.05).clamp(8.0, 18.0);
+    let fits = |ticks: bool, labels: bool| {
+        let mut tw = max_w;
+        while tw > 4.0 && need(tw, ticks, labels) > area.height() {
+            tw -= 0.5;
+        }
+        (need(tw, ticks, labels) <= area.height() && tw >= 6.0).then_some(tw)
+    };
+    let tube_w = match (fits(ticks > 0, labels), fits(ticks > 0, false), fits(false, false)) {
+        (Some(tw), _, _) => tw,
+        (None, Some(tw), _) => {
+            labels = false;
+            tw
+        }
+        (None, None, tw) => {
+            labels = false;
+            ticks = 0;
+            tw.unwrap_or(5.0)
+        }
+    };
     let bulb_r = tube_w * 0.95;
     let font = (tube_w * 0.75).clamp(8.0, 12.0);
-    let label_room = if ticks > 0 { tube_w * 0.6 + font * 1.5 } else { 0.0 };
-    let cy = (area.center().y - label_room / 2.0).max(area.top() + bulb_r + 2.5);
+    let used = need(tube_w, ticks > 0, labels);
+    let cy = area.top() + (area.height() - used) / 2.0 + bulb_r + 2.5;
     let bulb_c = pos2(area.left() + bulb_r + 4.5, cy);
-    let tube_end = area.right() - 2.0;
     let x_lo = bulb_c.x + bulb_r + tube_w * 0.3;
     let x_hi = tube_end - tube_w;
     let x_of = |f: f32| x_lo + (x_hi - x_lo) * f;
@@ -3802,8 +3841,9 @@ fn draw_thermometer_h(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &Widget
         let step = (hi - lo) / ticks as f64;
         let fid = FontId::proportional(font);
         let spacing = (x_hi - x_lo) / ticks as f32;
-        if spacing >= widest_label(p, lo, hi, step, &fid) + 4.0 {
-            for i in 0..=ticks {
+        let k = label_stride(spacing, widest_label(p, lo, hi, step, &fid), ticks);
+        if labels && k > 0 {
+            for i in (0..=ticks).step_by(k as usize) {
                 let v = lo + step * i as f64;
                 p.text(pos2(x_of(i as f32 / ticks as f32), y0 + tube_w * 0.6 + 2.0), Align2::CENTER_TOP, tick_label(v, step), fid.clone(), weak);
             }
@@ -3862,8 +3902,10 @@ fn draw_thermometer_classic_h(p: &Painter, rect: Rect, cfg: &WidgetCfg, val: Opt
     let unit_c = if dual { "\u{b0}C" } else { cfg.unit.trim() };
     let unit_c = if unit_c.is_empty() { "\u{b0}C" } else { unit_c };
     let unit_w = p.layout_no_wrap(unit_c.to_string(), sfont.clone(), ink).size().x.max(14.0);
-    let tube_end = reading_x - unit_w - 10.0;
-    if tube_end - bulb_c.x < 40.0 {
+    // Narrow plates leave out the unit names.
+    let show_units = reading_x - unit_w - 10.0 - bulb_c.x >= 60.0;
+    let tube_end = if show_units { reading_x - unit_w - 10.0 } else { reading_x - 6.0 };
+    if tube_end - bulb_c.x < 20.0 {
         return;
     }
     p.galley(pos2(reading_x, face.center().y - reading.size().y / 2.0), reading, ink);
@@ -3901,13 +3943,16 @@ fn draw_thermometer_classic_h(p: &Painter, rect: Rect, cfg: &WidgetCfg, val: Opt
         let len = if major { major_len } else { major_len * 0.55 };
         p.line_segment([pos2(x, y0), pos2(x, y0 - len)], Stroke::new(if major { 1.2_f32 } else { 0.8_f32 }, ink));
     }
-    if (x_hi - x_lo) / ticks as f32 >= widest_label(p, lo, hi, step, &sfont) + 4.0 {
-        for i in 0..=ticks {
+    let k = label_stride((x_hi - x_lo) / ticks as f32, widest_label(p, lo, hi, step, &sfont), ticks);
+    if k > 0 && y0 - major_len - 1.0 - font >= face.top() + 1.0 {
+        for i in (0..=ticks).step_by(k as usize) {
             let v = lo + step * i as f64;
             p.text(pos2(x_of(i as f32 / ticks as f32), y0 - major_len - 1.0), Align2::CENTER_BOTTOM, tick_label(v, step), sfont.clone(), ink);
         }
     }
-    p.text(pos2(tube_end + 5.0, y0 - major_len * 0.5), Align2::LEFT_CENTER, unit_c, sfont.clone(), ink);
+    if show_units {
+        p.text(pos2(tube_end + 5.0, y0 - major_len * 0.5), Align2::LEFT_CENTER, unit_c, sfont.clone(), ink);
+    }
 
     if dual {
         // °F below, at round Fahrenheit values.
@@ -3920,12 +3965,15 @@ fn draw_thermometer_classic_h(p: &Painter, rect: Rect, cfg: &WidgetCfg, val: Opt
             .find(|s| *s as f32 * px_per_f >= lw)
             .unwrap_or(200.0);
         let yb = cy + tube_w / 2.0 + 2.0;
+        let room = yb + major_len + 1.0 + font <= face.bottom() - 1.0;
         let fx = |fv: f64| x_lo + (x_hi - x_lo) * ((fv - flo) / (fhi - flo)) as f32;
         let mut v = (flo / fstep).ceil() * fstep;
         while v <= fhi + 1e-9 {
             let x = fx(v);
             p.line_segment([pos2(x, yb), pos2(x, yb + major_len)], Stroke::new(1.2_f32, ink));
-            p.text(pos2(x, yb + major_len + 1.0), Align2::CENTER_TOP, tick_label(v, fstep), sfont.clone(), ink);
+            if room {
+                p.text(pos2(x, yb + major_len + 1.0), Align2::CENTER_TOP, tick_label(v, fstep), sfont.clone(), ink);
+            }
             let half = v + fstep / 2.0;
             if half <= fhi {
                 let xh = fx(half);
@@ -3933,7 +3981,9 @@ fn draw_thermometer_classic_h(p: &Painter, rect: Rect, cfg: &WidgetCfg, val: Opt
             }
             v += fstep;
         }
-        p.text(pos2(tube_end + 5.0, yb + major_len * 0.5), Align2::LEFT_CENTER, "\u{b0}F", sfont, ink);
+        if show_units {
+            p.text(pos2(tube_end + 5.0, yb + major_len * 0.5), Align2::LEFT_CENTER, "\u{b0}F", sfont, ink);
+        }
     }
 }
 
