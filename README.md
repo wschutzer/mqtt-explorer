@@ -130,6 +130,7 @@ They run in the embedded QuickJS engine, sandboxed: no file or network access, a
 | On display | after a value arrived | the current value | set `event.text` (text and LED widgets) and/or `event.color` (`"#rrggbb"` or a color name) |
 | On tap / send | before the widget publishes | what would be sent; `event.topic` | change payload or topic; `event.preventDefault = true` sends nothing |
 | On timer | every N seconds | the current value | anything below, e.g. publish a heartbeat |
+| On long press | a push button held down (600 ms by default) | the button's long-press payload | like "on tap"; nothing is sent if there is neither a topic nor a payload |
 
 These work in all four events:
 
@@ -137,6 +138,10 @@ These work in all four events:
 * `app.publish(topic, payload, retain, qos)` sends. Objects are sent as JSON.
 * `app.log(...)` writes to the status bar and the Live log.
 * `app.lastPayload(topic)` returns the latest payload received on any topic, or `null`.
+* `app.vars` is shared by every script and binding, e.g. `app.vars.mode = 'away'`. It is not saved.
+* `widgets.<name>` reaches another widget by its **Script name** (or by its title, e.g. `widgets['Living room']`).
+  Read `.value`, or set `.visible`, `.disabled`, `.title`, `.text`, `.color` or `.value` (as if that value had arrived).
+  The changes last until the program is restarted.
 
 Examples:
 
@@ -154,7 +159,30 @@ var w = Number(app.lastPayload('power/volts')) * Number(app.lastPayload('power/a
 if (!isNaN(w)) app.publish('power/watts', w.toFixed(1));
 ```
 
-A widget whose script fails shows "⚠ script error"; hover over it for the message.
+### Bindings
+
+Under **Bindings** in the widget editor, single expressions set how a widget looks:
+
+| Binding | Example |
+|---|---|
+| Color | `value.temp > 30 ? 'red' : 'green'` |
+| Visible | `vars.mode == 'expert'` |
+| Disabled | `widgets.power.value == 'OFF'` |
+| Title | `'Pump ' + (value == 'ON' ? 'running' : 'stopped')` |
+| Text | `(value * 1.8 + 32).toFixed(1) + ' °F'` (text and LED widgets) |
+
+`value` is the widget's value (JSON is parsed, so `value.temp` works), `msg` the whole message, `topic`, `vars` (= `app.vars`) and `widgets`.
+They are worked out again for every message and whenever `app.vars` changes.
+Hidden widgets still show, faintly, in edit mode.
+
+### Sending: debounce, long press, connecting
+
+* **Debounce** (widgets that send): waits until the value has stopped changing for that long and sends only the last one.
+  Useful for sliders with "send while dragging".
+* **Long-press payload** (push buttons): holding the button sends this payload instead of the normal one; a bar shows the hold time.
+* **After connecting, send** (Connection tab): `topic=payload` lines sent every time the connection is made, e.g. `home/explorer/status=online`, optionally retained.
+
+A widget whose script or binding fails shows "⚠ script error"; hover over it for the message.
 Timers run while the program is open.
 Some desktops pause programs whose window is minimized, which also pauses their timers.
 

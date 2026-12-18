@@ -13,9 +13,20 @@
 //!                  `event.topic`; change them, or cancel with preventDefault.
 //! * on timer     - runs every N seconds; `event.payload` is the current value.
 //!
+//! * on long press - a push button held down; `event.payload` is its
+//!                  long-press payload.
+//!
 //! `event.data` is an object kept between calls (per widget).
 //! `app.publish(topic, payload, retain, qos)`, `app.log(...)` and
 //! `app.lastPayload(topic)` talk to the rest of the program.
+//! `app.vars` is shared by all scripts and expressions (not saved).
+//! `widgets.<name>` reaches another widget: read `.value`, set `.visible`,
+//! `.disabled`, `.title`, `.text`, `.color` or `.value` (until restart).
+//!
+//! Expressions (bindings) are one-liners such as
+//! `value.temp > 30 ? "red" : "green"`, with `value` (the widget's value,
+//! parsed as JSON when it is JSON), `msg` (the whole message), `topic`,
+//! `vars` and `widgets`.
 //!
 //! Scripts are sandboxed: no files, no network, a memory limit and a time
 //! limit per run, so a mistake cannot hang the program.
@@ -53,6 +64,11 @@ pub struct Event {
 struct Shared {
     actions: Vec<ScriptAction>,
     last: HashMap<String, String>,
+    /// Widget name -> current value, for `widgets.x.value`.
+    values: HashMap<String, String>,
+    /// `widgets.x.prop = value` assignments: (name, prop, JSON value).
+    overrides: Vec<(String, String, String)>,
+    vars_changed: bool,
 }
 
 pub struct Engine {
@@ -79,7 +95,47 @@ globalThis.app = {
     lastPayload: function (topic) {
         var p = __last(String(topic));
         return p === undefined ? null : p;
+    },
+    vars: new Proxy({}, {
+        set: function (t, k, v) { t[k] = v; __varsChanged(); return true; },
+        deleteProperty: function (t, k) { delete t[k]; __varsChanged(); return true; }
+    }),
+    setVar: function (k, v) { app.vars[k] = v; }
+};
+globalThis.__parse = function (s) {
+    if (s === undefined || s === null) return null;
+    try { return JSON.parse(s); } catch (e) { return s; }
+};
+globalThis.widgets = new Proxy({}, {
+    get: function (t, name) {
+        if (typeof name !== "string") return undefined;
+        if (!t[name]) {
+            t[name] = new Proxy({}, {
+                get: function (o, prop) {
+                    if (prop === "value") return __parse(__value(name));
+                    return o[prop];
+                },
+                set: function (o, prop, v) {
+                    o[prop] = v;
+                    __setProp(name, String(prop), JSON.stringify(v === undefined ? null : v));
+                    return true;
+                }
+            });
+        }
+        return t[name];
     }
+});
+globalThis.__exprCache = {};
+globalThis.__expr = function (code, value, raw, topic, asBool) {
+    var f = __exprCache[code];
+    if (!f) {
+        f = __exprCache[code] = new Function("value", "msg", "payload", "topic", "vars", "widgets", "app",
+            "return (" + code + "\n);");
+    }
+    var r = f(__parse(value), __parse(raw), value, topic, app.vars, widgets, app);
+    if (asBool) return !!r;
+    if (r === undefined || r === null) return null;
+    return (typeof r === "object") ? JSON.stringify(r) : String(r);
 };
 "#;
 
@@ -121,6 +177,28 @@ impl Engine {
                     s.borrow().last.get(&topic).cloned()
                 })?,
             )?;
+            let s = shared.clone();
+            g.set(
+                "__value",
+                Function::new(ctx.clone(), move |name: String| -> Option<String> { s.borrow().values.get(&name).cloned() })?,
+            )?;
+            let s = shared.clone();
+            g.set(
+                "__setProp",
+                Function::new(ctx.clone(), move |name: String, prop: String, json: String| {
+                    let mut sh = s.borrow_mut();
+                    if sh.overrides.len() < 10_000 {
+                        sh.overrides.push((name, prop, json));
+                    }
+                })?,
+            )?;
+            let s = shared.clone();
+            g.set(
+                "__varsChanged",
+                Function::new(ctx.clone(), move || {
+                    s.borrow_mut().vars_changed = true;
+                })?,
+            )?;
             ctx.eval::<(), _>(PRELUDE)?;
             Ok(())
         });
@@ -143,6 +221,41 @@ impl Engine {
     /// Everything scripts asked for since the last call.
     pub fn take_actions(&self) -> Vec<ScriptAction> {
         std::mem::take(&mut self.shared.borrow_mut().actions)
+    }
+
+    /// The value `widgets.<name>.value` returns.
+    pub fn set_widget_value(&self, name: &str, value: &str) {
+        let mut s = self.shared.borrow_mut();
+        if s.values.get(name).map(String::as_str) != Some(value) {
+            s.values.insert(name.to_string(), value.to_string());
+        }
+    }
+
+    /// `widgets.x.prop = v` assignments since the last call.
+    pub fn take_overrides(&self) -> Vec<(String, String, String)> {
+        std::mem::take(&mut self.shared.borrow_mut().overrides)
+    }
+
+    /// Did a script change `app.vars` since the last call?
+    pub fn take_vars_changed(&self) -> bool {
+        std::mem::take(&mut self.shared.borrow_mut().vars_changed)
+    }
+
+    /// Evaluate a binding expression. Text result (None for null/undefined),
+    /// or "true"/"false" when `as_bool`.
+    pub fn eval_expr(&self, code: &str, value: &str, raw: &str, topic: &str, as_bool: bool) -> Result<Option<String>, String> {
+        if code.trim().is_empty() {
+            return Ok(None);
+        }
+        self.deadline.set(Instant::now() + TIME_LIMIT);
+        self.ctx.with(|ctx| {
+            let res: rquickjs::Result<Option<String>> = (|| {
+                let f: Function = ctx.globals().get("__expr")?;
+                let v: Value = f.call((code, value, raw, topic, as_bool))?;
+                Ok(to_text(&ctx, v))
+            })();
+            res.map_err(|e| describe_error(&ctx, e))
+        })
     }
 
     /// Forget a widget's `event.data` (e.g. after its scripts were edited).
@@ -277,6 +390,28 @@ mod tests {
         let mut x = ev("2");
         e.run(1, "event.payload = String(Number(event.payload) * 2);", &mut x).unwrap();
         assert_eq!(x.payload, "4");
+    }
+
+    #[test]
+    fn expressions_vars_widgets() {
+        let e = Engine::new().unwrap();
+        let c = |code: &str, v: &str| e.eval_expr(code, v, v, "t", false).unwrap();
+        assert_eq!(c("value.temp > 30 ? 'red' : 'green'", r#"{"temp":31}"#).as_deref(), Some("red"));
+        assert_eq!(c("value > 30 ? 'red' : null", "12"), None);
+        assert_eq!(c("value + ' W'", "ON").as_deref(), Some("ON W"));
+        assert_eq!(e.eval_expr("value == 'ON'", "ON", "ON", "t", true).unwrap().as_deref(), Some("true"));
+        assert!(e.eval_expr("nope(", "1", "1", "t", false).is_err());
+
+        assert!(!e.take_vars_changed());
+        e.run(1, "app.vars.mode = 'eco'; widgets.pump.visible = false; widgets['Living room'].title = 'Sala';", &mut ev("")).unwrap();
+        assert!(e.take_vars_changed());
+        assert_eq!(c("vars.mode", "").as_deref(), Some("eco"));
+        let o = e.take_overrides();
+        assert_eq!(o[0], ("pump".to_string(), "visible".to_string(), "false".to_string()));
+        assert_eq!(o[1].2, "\"Sala\"");
+        e.set_widget_value("tank", r#"{"level":40}"#);
+        assert_eq!(c("widgets.tank.value.level * 2", "").as_deref(), Some("80"));
+        assert_eq!(c("widgets.none.value", ""), None);
     }
 
     #[test]

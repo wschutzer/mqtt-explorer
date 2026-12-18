@@ -449,6 +449,20 @@ pub struct WidgetCfg {
     pub on_tap: String,
     /// JavaScript run every `timer_secs` seconds.
     pub on_timer: String,
+    /// Push button held down: payload and script, after `long_ms`.
+    pub on_long: String,
+    pub long_payload: String,
+    pub long_ms: u32,
+    /// Name for scripts: `widgets.<name>` (the title works too).
+    pub name: String,
+    /// Expressions that set the color, visibility, disabled state, title and text.
+    pub bind_color: String,
+    pub bind_visible: String,
+    pub bind_disabled: String,
+    pub bind_title: String,
+    pub bind_text: String,
+    /// Wait this long after the last change before sending (0 = at once).
+    pub debounce_ms: u32,
     pub timer_secs: f64,
     pub color: [u8; 3],
 }
@@ -549,6 +563,16 @@ impl Default for WidgetCfg {
             on_receive: String::new(),
             on_display: String::new(),
             on_tap: String::new(),
+            on_long: String::new(),
+            long_payload: String::new(),
+            long_ms: 600,
+            name: String::new(),
+            bind_color: String::new(),
+            bind_visible: String::new(),
+            bind_disabled: String::new(),
+            bind_title: String::new(),
+            bind_text: String::new(),
+            debounce_ms: 0,
             on_timer: String::new(),
             timer_secs: 10.0,
             color: [0x25, 0x8c, 0xd9],
@@ -689,9 +713,26 @@ impl WidgetCfg {
     }
 
     pub fn has_scripts(&self) -> bool {
-        [&self.on_receive, &self.on_display, &self.on_tap, &self.on_timer]
+        [&self.on_receive, &self.on_display, &self.on_tap, &self.on_timer, &self.on_long]
             .iter()
             .any(|s| !s.trim().is_empty())
+            || self.has_bindings()
+    }
+
+    pub fn has_bindings(&self) -> bool {
+        [&self.bind_color, &self.bind_visible, &self.bind_disabled, &self.bind_title, &self.bind_text]
+            .iter()
+            .any(|s| !s.trim().is_empty())
+    }
+
+    /// Names scripts can use for this widget: its script name and its title.
+    pub fn script_names(&self) -> impl Iterator<Item = &str> {
+        [self.name.trim(), self.title.trim()].into_iter().filter(|n| !n.is_empty())
+    }
+
+    /// Does the long press do anything?
+    pub fn has_long_press(&self) -> bool {
+        self.kind == Kind::Button && !self.momentary && (!self.long_payload.is_empty() || !self.on_long.trim().is_empty())
     }
 
     pub fn publish_topic(&self) -> &str {
@@ -883,8 +924,17 @@ pub struct WState {
     joy: (f32, f32),
     joy_sent: Option<(f32, f32)>,
     joy_last: f64,
-    /// Whole last message (alarm / spinner rules with a path).
-    raw: Option<String>,
+    /// Whole last message (alarm / spinner rules with a path, bindings).
+    pub raw: Option<String>,
+    /// Set by bindings or by scripts (`widgets.x.visible = false`).
+    pub b_visible: Option<bool>,
+    pub b_disabled: Option<bool>,
+    pub b_title: Option<String>,
+    /// Bindings worked out at least once.
+    pub bind_init: bool,
+    /// Push button: when the press began; the long press already fired.
+    press_t0: Option<f64>,
+    long_fired: bool,
     /// Image: decoded, waiting to be uploaded; the texture; a decode error.
     image_new: Option<egui::ColorImage>,
     image_tex: Option<egui::TextureHandle>,
@@ -971,7 +1021,7 @@ impl WState {
             return;
         }
         let raw = String::from_utf8_lossy(payload);
-        if matches!(cfg.kind, Kind::Alarm | Kind::Spinner) {
+        if matches!(cfg.kind, Kind::Alarm | Kind::Spinner) || cfg.has_bindings() {
             self.raw = Some(raw.to_string());
         }
         if cfg.kind == Kind::Energy && !cfg.power_json_path.trim().is_empty() {
@@ -1268,6 +1318,10 @@ pub struct Publish {
     pub payload: String,
     pub qos: u8,
     pub retain: bool,
+    /// A long press: the "on long press" script runs instead of "on tap".
+    pub long: bool,
+    /// Already waited for the debounce time.
+    pub due: bool,
 }
 
 pub enum DashAction {
@@ -1282,8 +1336,13 @@ pub enum DashAction {
 }
 
 fn send_raw(cfg: &WidgetCfg, payload: &str, out: &mut Vec<DashAction>) {
+    send_publish(cfg, payload, false, out);
+}
+
+fn send_publish(cfg: &WidgetCfg, payload: &str, long: bool, out: &mut Vec<DashAction>) {
     let topic = cfg.publish_topic();
-    if !valid_topic(topic) && cfg.on_tap.trim().is_empty() {
+    let script = if long { &cfg.on_long } else { &cfg.on_tap };
+    if !valid_topic(topic) && script.trim().is_empty() {
         out.push(DashAction::Info(format!("\u{201c}{}\u{201d} has no valid topic to send to", cfg.title)));
         return;
     }
@@ -1293,6 +1352,8 @@ fn send_raw(cfg: &WidgetCfg, payload: &str, out: &mut Vec<DashAction>) {
         payload: payload.to_string(),
         qos: cfg.qos,
         retain: cfg.retain,
+        long,
+        due: false,
     }));
 }
 
@@ -1344,6 +1405,7 @@ enum ScriptTab {
     Display,
     Tap,
     Timer,
+    Long,
 }
 
 impl Editor {
@@ -1621,10 +1683,14 @@ fn grid(
             let (c, r, ww, hh) = fit(w);
             let rect = cell(c, r, ww, hh);
             let dragging_this = dui.drag.as_ref().is_some_and(|d| d.id == w.id);
+            let st = states.entry(w.id).or_default();
+            let hidden = st.b_visible == Some(false);
+            if hidden && !dui.edit_mode {
+                continue;
+            }
             if !w.kind.frameless() || dui.edit_mode {
                 card(ui, rect, dragging_this);
             }
-            let st = states.entry(w.id).or_default();
             let mut child = ui.new_child(
                 UiBuilder::new()
                     .id_salt(("widget", w.id))
@@ -1632,8 +1698,12 @@ fn grid(
                     .layout(Layout::top_down(Align::Center)),
             );
             child.set_clip_rect(rect.shrink(2.0).intersect(ui.clip_rect()));
-            if dui.edit_mode {
+            if dui.edit_mode || st.b_disabled == Some(true) {
                 child.disable();
+            }
+            if hidden {
+                // Edit mode shows hidden widgets faintly.
+                child.multiply_opacity(0.35);
             }
             body(&mut child, w, st, out, now);
 
@@ -1791,8 +1861,9 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
         display::panel(ui, cfg, st, accent, outer);
         return;
     }
-    if !cfg.title.is_empty() {
-        ui.add(Label::new(RichText::new(&cfg.title).size(13.0).color(ui.visuals().weak_text_color())).truncate());
+    let title = st.b_title.as_deref().unwrap_or(&cfg.title);
+    if !title.is_empty() {
+        ui.add(Label::new(RichText::new(title).size(13.0).color(ui.visuals().weak_text_color())).truncate());
     }
     if let Some(err) = &st.script_error {
         ui.add(Label::new(RichText::new("\u{26a0} script error").size(11.0).color(ui.visuals().error_fg_color)))
@@ -1834,15 +1905,7 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
                 .fill(fill)
                 .corner_radius(CornerRadius::same(8));
             let resp = ui.add_sized(size, btn);
-            if cfg.momentary {
-                let down = resp.is_pointer_button_down_on();
-                if down != st.pressed {
-                    st.pressed = down;
-                    send_raw(cfg, if down { &cfg.on_payload } else { &cfg.off_payload }, out);
-                }
-            } else if resp.clicked() {
-                send_raw(cfg, &cfg.on_payload, out);
-            }
+            inputs::button_press(ui, &resp, cfg, st, out, now);
         }
 
         Kind::Switch => {
@@ -3435,7 +3498,8 @@ pub fn editor_window(ctx: &egui::Context, dui: &mut DashUi, dashboards: &mut [Da
 }
 
 fn script_section(ui: &mut egui::Ui, c: &mut WidgetCfg, tab: &mut ScriptTab) {
-    let count = [&c.on_receive, &c.on_display, &c.on_tap, &c.on_timer].iter().filter(|s| !s.trim().is_empty()).count();
+    bindings_section(ui, c);
+    let count = [&c.on_receive, &c.on_display, &c.on_tap, &c.on_timer, &c.on_long].iter().filter(|s| !s.trim().is_empty()).count();
     let title = if count > 0 { format!("Scripts (JavaScript) \u{2013} {count} set") } else { "Scripts (JavaScript)".to_string() };
     egui::CollapsingHeader::new(title).id_salt("scripts").default_open(count > 0).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -3444,7 +3508,11 @@ fn script_section(ui: &mut egui::Ui, c: &mut WidgetCfg, tab: &mut ScriptTab) {
                 (ScriptTab::Display, "On display", &c.on_display),
                 (ScriptTab::Tap, "On tap / send", &c.on_tap),
                 (ScriptTab::Timer, "On timer", &c.on_timer),
+                (ScriptTab::Long, "On long press", &c.on_long),
             ] {
+                if t == ScriptTab::Long && c.kind != Kind::Button {
+                    continue;
+                }
                 let label = if code.trim().is_empty() { name.to_string() } else { format!("{name} \u{25cf}") };
                 ui.selectable_value(tab, t, label);
             }
@@ -3468,6 +3536,12 @@ fn script_section(ui: &mut egui::Ui, c: &mut WidgetCfg, tab: &mut ScriptTab) {
                 "Runs before the widget sends event.payload to event.topic (click, toggle, slider, \u{2026}).\n\
                  Change them, or set event.preventDefault = true to send nothing.",
                 "// Send JSON instead of the bare value\nevent.payload = JSON.stringify({ state: event.payload, at: Date.now() });",
+            ),
+            ScriptTab::Long => (
+                &mut c.on_long,
+                "Runs when the push button is held down (see \u{201c}Long press\u{201d} above). event.payload is the long-press payload;\n\
+                 the result is sent to event.topic unless event.preventDefault is set.",
+                "// Toggle a variable and show it on another widget\napp.vars.away = !app.vars.away;\nwidgets.status.text = app.vars.away ? 'Away' : 'Home';\nevent.preventDefault = true;",
             ),
             ScriptTab::Timer => (
                 &mut c.on_timer,
@@ -3498,10 +3572,38 @@ fn script_section(ui: &mut egui::Ui, c: &mut WidgetCfg, tab: &mut ScriptTab) {
                 code.push_str(example);
             }
             ui.label(
-                RichText::new("event.data keeps values between calls \u{b7} app.publish(topic, payload, retain, qos) \u{b7} app.log(\u{2026}) \u{b7} app.lastPayload(topic)")
+                RichText::new("event.data keeps values between calls \u{b7} app.publish(topic, payload, retain, qos) \u{b7} app.log(\u{2026}) \u{b7} app.lastPayload(topic) \u{b7} app.vars \u{b7} widgets.<name>.visible / .disabled / .title / .text / .color / .value")
                     .size(11.0)
                     .weak(),
             );
+        });
+    });
+}
+
+/// Expressions that drive how the widget looks.
+fn bindings_section(ui: &mut egui::Ui, c: &mut WidgetCfg) {
+    let count = [&c.bind_color, &c.bind_visible, &c.bind_disabled, &c.bind_title, &c.bind_text].iter().filter(|s| !s.trim().is_empty()).count();
+    let title = if count > 0 { format!("Bindings (expressions) \u{2013} {count} set") } else { "Bindings (expressions)".to_string() };
+    egui::CollapsingHeader::new(title).id_salt("bindings").default_open(count > 0).show(ui, |ui| {
+        ui.label(
+            RichText::new(
+                "One JavaScript expression each, worked out again for every message and whenever app.vars changes.\n\
+                 value = the widget's value (JSON is parsed: value.temp), msg = the whole message, vars = app.vars, widgets.<name>.value.",
+            )
+            .size(11.5)
+            .weak(),
+        );
+        egui::Grid::new("bindings-grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            let row = |ui: &mut egui::Ui, label: &str, v: &mut String, hint: &str| {
+                ui.label(label);
+                ui.add(TextEdit::singleline(v).code_editor().hint_text(hint).desired_width(320.0));
+                ui.end_row();
+            };
+            row(ui, "Color", &mut c.bind_color, "value > 30 ? 'red' : 'green'");
+            row(ui, "Visible", &mut c.bind_visible, "vars.mode == 'expert'");
+            row(ui, "Disabled", &mut c.bind_disabled, "widgets.power.value == 'OFF'");
+            row(ui, "Title", &mut c.bind_title, "'Pump ' + (value == 'ON' ? 'running' : 'stopped')");
+            row(ui, "Text", &mut c.bind_text, "(value * 1.8 + 32).toFixed(1) + ' \u{b0}F'  (text and LED widgets)");
         });
     });
 }
@@ -3550,6 +3652,15 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
         }
     });
     ui.end_row();
+    if c.kind.publishes() {
+        ui.label("Debounce");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut c.debounce_ms).range(0..=60_000).suffix(" ms"));
+            ui.label(RichText::new("send only the last value after it settles; 0 = at once").weak());
+        });
+        ui.end_row();
+    }
+    text_row(ui, "Script name", &mut c.name, "optional: widgets.<name> in scripts, e.g. pump");
 
     match c.kind {
         Kind::Knob | Kind::ArcSlider | Kind::Range | Kind::Stepper | Kind::Checkbox | Kind::Joystick | Kind::Date | Kind::Time => {
@@ -3579,6 +3690,14 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
             ui.end_row();
             if c.momentary {
                 text_row(ui, "Release payload", &mut c.off_payload, "sent when released");
+            } else {
+                text_row(ui, "Long-press payload", &mut c.long_payload, "optional: sent instead when held down");
+                ui.label("Long press");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut c.long_ms).range(200..=5000).suffix(" ms"));
+                    ui.label(RichText::new("hold time (also runs the \u{201c}on long press\u{201d} script)").weak());
+                });
+                ui.end_row();
             }
         }
         Kind::Switch | Kind::Led => {

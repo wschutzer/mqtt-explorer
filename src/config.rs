@@ -33,6 +33,9 @@ pub struct Config {
     pub last_tab: String,
     /// "smooth", "economy" or "off".
     pub animations: String,
+    /// Sent after every (re)connection: `topic=payload` lines.
+    pub on_connect: String,
+    pub on_connect_retain: bool,
 }
 
 impl Default for Config {
@@ -57,6 +60,8 @@ impl Default for Config {
             split: 0.55,
             last_tab: "explorer".into(),
             animations: "economy".into(),
+            on_connect: String::new(),
+            on_connect_retain: false,
         }
     }
 }

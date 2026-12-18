@@ -476,14 +476,7 @@ pub(super) fn icon_button(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, o
     let r = ((rect.width().min(rect.height() - caption_h)) / 2.0 * 0.85).clamp(12.0, 90.0);
     let c = pos2(rect.center().x, rect.top() + (rect.height() - caption_h) / 2.0);
     let down = resp.is_pointer_button_down_on();
-    if cfg.momentary {
-        if down != st.pressed {
-            st.pressed = down;
-            send_raw(cfg, if down { &cfg.on_payload } else { &cfg.off_payload }, out);
-        }
-    } else if resp.clicked() {
-        send_raw(cfg, &cfg.on_payload, out);
-    }
+    button_press(ui, &resp, cfg, st, out, ui.input(|i| i.time));
     let p = ui.painter_at(rect);
     let fill = if down { accent.gamma_multiply(0.6) } else if resp.hovered() { accent.gamma_multiply(1.15) } else { accent };
     p.circle_filled(c + vec2(0.0, 2.0), r, Color32::from_black_alpha(70));
@@ -491,6 +484,43 @@ pub(super) fn icon_button(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, o
     paint_icon(&p, c, r * 0.95, cfg.icon.trim(), Color32::WHITE);
     if !cfg.label.is_empty() {
         p.text(pos2(rect.center().x, rect.bottom()), Align2::CENTER_BOTTOM, &cfg.label, FontId::proportional(14.0), ui.visuals().text_color());
+    }
+}
+
+/// Push button presses: momentary, click, and long press.
+pub(super) fn button_press(ui: &egui::Ui, resp: &egui::Response, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashAction>, now: f64) {
+    let down = resp.is_pointer_button_down_on();
+    if cfg.momentary {
+        if down != st.pressed {
+            st.pressed = down;
+            send_raw(cfg, if down { &cfg.on_payload } else { &cfg.off_payload }, out);
+        }
+        return;
+    }
+    if !cfg.has_long_press() {
+        if resp.clicked() {
+            send_raw(cfg, &cfg.on_payload, out);
+        }
+        return;
+    }
+    let hold = cfg.long_ms.max(200) as f64 / 1000.0;
+    if down {
+        let t0 = *st.press_t0.get_or_insert(now);
+        let f = ((now - t0) / hold).min(1.0) as f32;
+        if !st.long_fired && f >= 1.0 {
+            st.long_fired = true;
+            send_publish(cfg, &cfg.long_payload, true, out);
+        } else if !st.long_fired {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
+        // How far the hold has got: a bar along the bottom.
+        let r = resp.rect;
+        let bar = Rect::from_min_size(pos2(r.left() + 6.0, r.bottom() - 5.0), vec2((r.width() - 12.0) * f, 3.0));
+        ui.painter().rect_filled(bar, CornerRadius::same(1), Color32::WHITE.gamma_multiply(0.8));
+    } else if st.press_t0.take().is_some() {
+        if !std::mem::take(&mut st.long_fired) && (resp.clicked() || resp.hovered()) {
+            send_raw(cfg, &cfg.on_payload, out);
+        }
     }
 }
 

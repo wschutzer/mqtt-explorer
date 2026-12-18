@@ -69,6 +69,8 @@ pub struct App {
     frames: u64,
     /// Next run time of each widget's timer script.
     timers: HashMap<u64, f64>,
+    /// Debounced sends waiting for their time.
+    pending: HashMap<u64, (dashboard::Publish, f64)>,
     share_open: bool,
     share_topic: String,
     share_retain: bool,
@@ -143,6 +145,7 @@ impl App {
             name_w_cache: (u64::MAX, 0.0),
             frames: 0,
             timers: HashMap::new(),
+            pending: HashMap::new(),
             share_open: false,
             share_topic: String::new(),
             share_retain: true,
@@ -265,8 +268,12 @@ impl App {
             match ev {
                 NetEvent::Status { gen, state, text } => {
                     if self.link.is_current(gen) {
+                        let now_connected = state == LinkState::Connected && self.state != LinkState::Connected;
                         self.link.connected = state == LinkState::Connected;
                         self.set_status(state, text);
+                        if now_connected {
+                            self.connected_publishes();
+                        }
                     }
                 }
                 NetEvent::Msg { gen, topic, payload, qos, retain, ts, size } => {
@@ -289,6 +296,96 @@ impl App {
         // once more to show it fall to zero, then not at all.
         if self.active && (self.rate_count > 0 || self.rate > 0.0) {
             ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    /// The "after connecting, send" list of the Connection tab.
+    fn connected_publishes(&mut self) {
+        let retain = self.cfg.on_connect_retain;
+        let list: Vec<(String, String)> = self
+            .cfg
+            .on_connect
+            .lines()
+            .filter_map(|l| {
+                let (t, p) = l.split_once('=')?;
+                Some((t.trim().to_string(), p.trim_start().to_string()))
+            })
+            .filter(|(t, _)| valid_topic(t))
+            .collect();
+        for (t, p) in list {
+            self.publish(&t, p.as_bytes(), 1, retain);
+        }
+    }
+
+    /// Bindings, `app.vars` changes and `widgets.x...` assignments.
+    fn script_effects(&mut self, ctx: &egui::Context) {
+        let Some(e) = &self.engine else { return };
+        let vars = e.take_vars_changed();
+        let overrides = e.take_overrides();
+        let mut changed = !overrides.is_empty();
+        for w in self.cfg.dashboards.iter().flat_map(|d| d.widgets.iter()) {
+            if w.has_bindings() {
+                let st = self.states.entry(w.id).or_default();
+                if vars || !st.bind_init {
+                    eval_bindings(e, w, st);
+                    changed = true;
+                }
+            }
+        }
+        for (name, prop, json) in overrides {
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
+            let text = match &v {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(s) => Some(s.clone()),
+                other => Some(other.to_string()),
+            };
+            let truthy = match &v {
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::Null => false,
+                serde_json::Value::Number(n) => n.as_f64() != Some(0.0),
+                serde_json::Value::String(s) => !s.is_empty(),
+                _ => true,
+            };
+            let targets: Vec<&WidgetCfg> =
+                self.cfg.dashboards.iter().flat_map(|d| d.widgets.iter()).filter(|w| w.script_names().any(|n| n == name)).collect();
+            if targets.is_empty() {
+                self.info = format!("Script: no widget called \u{201c}{name}\u{201d}");
+            }
+            for w in targets {
+                let st = self.states.entry(w.id).or_default();
+                match prop.as_str() {
+                    "visible" => st.b_visible = Some(truthy),
+                    "disabled" => st.b_disabled = Some(truthy),
+                    "title" => st.b_title = text.clone(),
+                    "text" => st.disp_text = text.clone(),
+                    "color" => st.disp_color = text.as_deref().and_then(named_color),
+                    "value" => deliver(Some(e), w, st, w.sub_topic.trim(), text.clone().unwrap_or_default().as_bytes(), now()),
+                    _ => {}
+                }
+            }
+        }
+        if changed {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Send debounced values whose time has come.
+    fn flush_pending(&mut self, ctx: &egui::Context) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let t = now();
+        let due: Vec<u64> = self.pending.iter().filter(|(_, (_, at))| *at <= t).map(|(id, _)| *id).collect();
+        let mut actions = Vec::new();
+        for id in due {
+            if let Some((mut p, _)) = self.pending.remove(&id) {
+                p.due = true;
+                actions.push(DashAction::Publish(p));
+            }
+        }
+        self.handle_actions(actions);
+        if let Some(next) = self.pending.values().map(|(_, at)| *at).reduce(f64::min) {
+            ctx.request_repaint_after(Duration::from_secs_f64((next - t).max(0.01)));
         }
     }
 
@@ -789,6 +886,28 @@ impl App {
                     });
                     if self.active {
                         ui.label(RichText::new("Disconnect to change the settings above.").weak().size(11.5));
+                    }
+
+                    ui.add_space(18.0);
+                    ui.separator();
+                    ui.heading("After connecting, send");
+                    ui.label(
+                        RichText::new("One message per line as topic=payload, sent every time the connection is made (QoS 1), e.g. home/explorer/status=online")
+                            .weak()
+                            .size(11.5),
+                    );
+                    if ui
+                        .add(TextEdit::multiline(&mut self.cfg.on_connect).code_editor().desired_rows(3).desired_width(f32::INFINITY).hint_text("home/explorer/status=online"))
+                        .changed()
+                    {
+                        self.dirty = true;
+                    }
+                    if ui.checkbox(&mut self.cfg.on_connect_retain, "Retain these messages").changed() {
+                        self.dirty = true;
+                    }
+                    let bad = self.cfg.on_connect.lines().filter(|l| !l.trim().is_empty()).filter(|l| l.split_once('=').is_none_or(|(t, _)| !valid_topic(t.trim()))).count();
+                    if bad > 0 {
+                        ui.colored_label(ui.visuals().error_fg_color, format!("{bad} line(s) are not topic=payload and will be skipped."));
                     }
 
                     ui.add_space(18.0);
@@ -1350,20 +1469,21 @@ impl App {
         for a in actions {
             match a {
                 DashAction::Publish(mut p) => {
-                    let code = self
-                        .cfg
-                        .dashboards
-                        .iter()
-                        .flat_map(|d| d.widgets.iter())
-                        .find(|w| w.id == p.widget)
-                        .map(|w| w.on_tap.clone())
-                        .unwrap_or_default();
+                    let w = self.cfg.dashboards.iter().flat_map(|d| d.widgets.iter()).find(|w| w.id == p.widget);
+                    let debounce = w.map_or(0, |w| w.debounce_ms);
+                    if debounce > 0 && !p.due && !p.long {
+                        // Keep only the latest value; send it once things settle.
+                        self.pending.insert(p.widget, (p, now() + debounce as f64 / 1000.0));
+                        continue;
+                    }
+                    let code = w.map(|w| if p.long { w.on_long.clone() } else { w.on_tap.clone() }).unwrap_or_default();
+                    let event_name = if p.long { "on long press" } else { "on tap" };
                     if let (Some(e), false) = (&self.engine, code.trim().is_empty()) {
                         let mut ev = Event { payload: p.payload.clone(), topic: p.topic.clone(), ..Default::default() };
                         let res = e.run(p.widget, &code, &mut ev);
                         let ok = res.is_ok();
                         let st = self.states.entry(p.widget).or_default();
-                        record(st, "on tap", res);
+                        record(st, event_name, res);
                         if let Some(err) = &st.script_error {
                             self.info = err.clone();
                         }
@@ -1425,6 +1545,9 @@ impl eframe::App for App {
         let mut actions = Vec::new();
         dashboard::editor_window(ctx, &mut self.dui, &mut self.cfg.dashboards, &mut self.states, &mut actions);
         self.handle_actions(actions);
+        self.flush_pending(ctx);
+        self.script_effects(ctx);
+        self.flush_script_actions();
         self.confirm_clear_dialog(ctx);
         self.share_window(ctx);
         self.load_window(ctx);
@@ -1494,6 +1617,53 @@ fn deliver(engine: Option<&Engine>, w: &WidgetCfg, st: &mut WState, topic: &str,
         }
         record(st, "on display", res);
     }
+    if let Some(e) = engine {
+        if let Some(v) = &st.value {
+            for n in w.script_names() {
+                e.set_widget_value(n, v);
+            }
+        }
+        if w.has_bindings() {
+            eval_bindings(e, w, st);
+        }
+    }
+}
+
+/// Work out a widget's binding expressions.
+fn eval_bindings(e: &Engine, w: &WidgetCfg, st: &mut WState) {
+    st.bind_init = true;
+    let value = st.value.clone().unwrap_or_default();
+    let raw = st.raw.clone().unwrap_or_else(|| value.clone());
+    let topic = w.sub_topic.trim();
+    let mut err: Option<String> = None;
+    let mut run = |code: &str, as_bool: bool| -> Option<Option<String>> {
+        if code.trim().is_empty() {
+            return None;
+        }
+        match e.eval_expr(code, &value, &raw, topic, as_bool) {
+            Ok(v) => Some(v),
+            Err(x) => {
+                err.get_or_insert(x);
+                Some(None)
+            }
+        }
+    };
+    if let Some(v) = run(&w.bind_color, false) {
+        st.disp_color = v.as_deref().and_then(named_color);
+    }
+    if let Some(v) = run(&w.bind_visible, true) {
+        st.b_visible = Some(v.as_deref() != Some("false"));
+    }
+    if let Some(v) = run(&w.bind_disabled, true) {
+        st.b_disabled = Some(v.as_deref() == Some("true"));
+    }
+    if let Some(v) = run(&w.bind_title, false) {
+        st.b_title = v;
+    }
+    if let Some(v) = run(&w.bind_text, false) {
+        st.disp_text = v;
+    }
+    record(st, "binding", err.map_or(Ok(()), Err));
 }
 
 /// Remember a script error on the widget (or clear an old one of the same event).
