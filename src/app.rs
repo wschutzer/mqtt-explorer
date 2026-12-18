@@ -24,6 +24,7 @@ const ROW_H: f32 = 20.0;
 enum Tab {
     Explorer,
     Dashboard,
+    Connection,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -100,7 +101,11 @@ impl App {
             .max()
             .unwrap_or(0)
             + 1;
-        let start_tab = if cfg.last_tab == "dashboard" { Tab::Dashboard } else { Tab::Explorer };
+        let start_tab = match cfg.last_tab.as_str() {
+            "dashboard" => Tab::Dashboard,
+            "connection" => Tab::Connection,
+            _ => Tab::Explorer,
+        };
         let (engine, engine_error) = match Engine::new() {
             Ok(e) => (Some(e), None),
             Err(e) => (None, Some(format!("Scripts are disabled: {e}"))),
@@ -634,67 +639,160 @@ impl App {
 
     // ------------------------------------------------------------------ UI --
 
-    fn connection_bar(&mut self, ui: &mut egui::Ui) {
-        let editable = !self.active;
+    fn state_color(&self) -> Color32 {
+        match self.state {
+            LinkState::Disconnected => Color32::from_gray(136),
+            LinkState::Connecting => Color32::from_rgb(0xe6, 0x95, 0x00),
+            LinkState::Connected => Color32::from_rgb(0x2e, 0x9e, 0x3f),
+            LinkState::Error => Color32::from_rgb(0xd0, 0x30, 0x30),
+        }
+    }
+
+    /// Tab row, with the connection indicator on the right.
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(editable, |ui| {
-                ui.label("Host");
-                ui.add(TextEdit::singleline(&mut self.cfg.host).desired_width(150.0));
-                ui.label("Port");
-                ui.add(TextEdit::singleline(&mut self.port_text).desired_width(50.0));
-                if ui.checkbox(&mut self.cfg.tls, "TLS").changed() {
-                    match (self.cfg.tls, self.port_text.trim()) {
-                        (true, "1883") => self.port_text = "8883".into(),
-                        (false, "8883") => self.port_text = "1883".into(),
-                        _ => {}
-                    }
-                }
-                if self.cfg.tls {
-                    ui.checkbox(&mut self.cfg.tls_accept_any, "Accept self-signed").on_hover_text(
-                        "Accept any server certificate, e.g. a self-generated one.\n\
-                         Traffic is still encrypted, but the server's identity is not checked.",
-                    );
-                }
-                ui.label("Client ID");
-                ui.add(TextEdit::singleline(&mut self.cfg.client_id).desired_width(130.0));
-                ui.label("User");
-                ui.add(TextEdit::singleline(&mut self.cfg.username).desired_width(100.0));
-                ui.label("Password");
-                ui.add(TextEdit::singleline(&mut self.cfg.password).password(true).desired_width(100.0));
-            });
-            ui.checkbox(&mut self.cfg.remember_password, "Remember")
-                .on_hover_text("Store the password in the settings file (readable only by you)");
-            ui.checkbox(&mut self.cfg.auto_connect, "Auto-connect")
-                .on_hover_text("Connect when the program starts");
-            let label = if self.active { "Disconnect" } else { "Connect" };
-            if ui.add(egui::Button::new(RichText::new(label).strong()).min_size(vec2(90.0, 0.0))).clicked() {
-                if self.active {
-                    self.disconnect();
-                } else {
-                    self.connect();
-                }
-            }
-            let color = match self.state {
-                LinkState::Disconnected => Color32::from_gray(136),
-                LinkState::Connecting => Color32::from_rgb(0xe6, 0x95, 0x00),
-                LinkState::Connected => Color32::from_rgb(0x2e, 0x9e, 0x3f),
-                LinkState::Error => Color32::from_rgb(0xd0, 0x30, 0x30),
-            };
-            let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 6.0, color);
-            ui.label(&self.status);
-        });
-        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Explorer, RichText::new("  Explorer  ").size(15.0));
-            ui.selectable_value(&mut self.tab, Tab::Dashboard, RichText::new("  Dashboard  ").size(15.0));
+            for (tab, name) in [(Tab::Explorer, "Explorer"), (Tab::Dashboard, "Dashboard"), (Tab::Connection, "Connection")] {
+                ui.selectable_value(&mut self.tab, tab, RichText::new(format!("  {name}  ")).size(15.0));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                egui::widgets::global_theme_preference_switch(ui);
-                ui.label(RichText::new("Ctrl +/\u{2212} to zoom").weak().size(11.0));
+                let short = match self.state {
+                    LinkState::Connected => format!("Connected \u{b7} {}", self.cfg.host.trim()),
+                    LinkState::Connecting => "Connecting\u{2026}".to_string(),
+                    LinkState::Error => "Connection problem".to_string(),
+                    LinkState::Disconnected => "Disconnected".to_string(),
+                };
+                // Dot + text as one clickable item (laid out right to left).
+                let resp = ui
+                    .add(egui::Label::new(RichText::new(short).size(13.0)).sense(Sense::click()).truncate())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let (r, dot) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
+                ui.painter().circle_filled(r.center(), 6.0, self.state_color());
+                let tip = format!("{}\nClick to open the Connection tab", self.status);
+                if resp.on_hover_text(&tip).clicked() || dot.on_hover_text(&tip).clicked() {
+                    self.tab = Tab::Connection;
+                }
             });
         });
         ui.add_space(2.0);
+    }
+
+    fn connection_tab(&mut self, ui: &mut egui::Ui) {
+        let editable = !self.active;
+        let mut go = false;
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            ui.add_space(12.0);
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(560.0);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.heading("Broker");
+                    ui.add_space(6.0);
+                    egui::Grid::new("connection-form").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                        let field = |ui: &mut egui::Ui, label: &str, value: &mut String, width: f32, password: bool| {
+                            ui.label(label);
+                            let r = ui.add_enabled(
+                                editable,
+                                TextEdit::singleline(value).password(password).desired_width(width),
+                            );
+                            ui.end_row();
+                            r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                        };
+                        go |= field(ui, "Host", &mut self.cfg.host, 300.0, false);
+                        go |= field(ui, "Port", &mut self.port_text, 80.0, false);
+
+                        ui.label("Security");
+                        ui.add_enabled_ui(editable, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut self.cfg.tls, "TLS").changed() {
+                                    match (self.cfg.tls, self.port_text.trim()) {
+                                        (true, "1883") => self.port_text = "8883".into(),
+                                        (false, "8883") => self.port_text = "1883".into(),
+                                        _ => {}
+                                    }
+                                }
+                                if self.cfg.tls {
+                                    ui.checkbox(&mut self.cfg.tls_accept_any, "Accept self-signed certificate").on_hover_text(
+                                        "Accept any server certificate, e.g. a self-generated one.\n\
+                                         Traffic is still encrypted, but the server's identity is not checked.",
+                                    );
+                                }
+                            });
+                        });
+                        ui.end_row();
+
+                        ui.label("Client ID");
+                        ui.horizontal(|ui| {
+                            let r = ui.add_enabled(editable, TextEdit::singleline(&mut self.cfg.client_id).desired_width(220.0));
+                            go |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                            if ui.add_enabled(editable, egui::Button::new("New")).on_hover_text("Generate a random client ID").clicked() {
+                                self.cfg.client_id = config::random_client_id();
+                            }
+                        });
+                        ui.end_row();
+
+                        go |= field(ui, "User", &mut self.cfg.username, 220.0, false);
+                        go |= field(ui, "Password", &mut self.cfg.password, 220.0, true);
+
+                        ui.label("");
+                        ui.vertical(|ui| {
+                            ui.checkbox(&mut self.cfg.remember_password, "Remember password")
+                                .on_hover_text("Store the password in the settings file (readable only by you)");
+                            ui.checkbox(&mut self.cfg.auto_connect, "Connect when the program starts");
+                        });
+                        ui.end_row();
+                    });
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let label = if self.active { "Disconnect" } else { "Connect" };
+                        if ui.add(egui::Button::new(RichText::new(label).strong().size(15.0)).min_size(vec2(120.0, 30.0))).clicked() {
+                            go = true;
+                        }
+                        let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 6.0, self.state_color());
+                        ui.add(egui::Label::new(&self.status).wrap());
+                    });
+                    if self.active {
+                        ui.label(RichText::new("Disconnect to change the settings above.").weak().size(11.5));
+                    }
+
+                    ui.add_space(18.0);
+                    ui.separator();
+                    ui.heading("Appearance");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Theme");
+                        egui::widgets::global_theme_preference_buttons(ui);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Zoom {:.0} %", ui.ctx().zoom_factor() * 100.0));
+                        if ui.button("\u{2212}").clicked() {
+                            ui.ctx().set_zoom_factor((ui.ctx().zoom_factor() - 0.1).max(0.5));
+                        }
+                        if ui.button("+").clicked() {
+                            ui.ctx().set_zoom_factor((ui.ctx().zoom_factor() + 0.1).min(3.0));
+                        }
+                        if ui.button("Reset").clicked() {
+                            ui.ctx().set_zoom_factor(1.0);
+                        }
+                        ui.label(RichText::new("(also Ctrl + / Ctrl \u{2212} / Ctrl 0)").weak().size(11.5));
+                    });
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(format!("Settings are saved in {}", config::config_path().display()))
+                            .weak()
+                            .size(11.5),
+                    );
+                });
+            });
+        });
+        if go {
+            if self.active {
+                self.disconnect();
+            } else {
+                self.connect();
+            }
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1216,11 +1314,12 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_network(ctx);
 
-        egui::TopBottomPanel::top("connection").show(ctx, |ui| self.connection_bar(ui));
+        egui::TopBottomPanel::top("tabs").show(ctx, |ui| self.tab_bar(ui));
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Explorer => self.explorer(ui),
             Tab::Dashboard => self.dashboard(ui),
+            Tab::Connection => self.connection_tab(ui),
         });
 
         let mut actions = Vec::new();
@@ -1231,7 +1330,11 @@ impl eframe::App for App {
         self.load_window(ctx);
         self.run_timers(ctx);
 
-        let tab_name = if self.tab == Tab::Dashboard { "dashboard" } else { "explorer" };
+        let tab_name = match self.tab {
+            Tab::Explorer => "explorer",
+            Tab::Dashboard => "dashboard",
+            Tab::Connection => "connection",
+        };
         if self.cfg.last_tab != tab_name {
             self.cfg.last_tab = tab_name.into();
             self.dirty = true;

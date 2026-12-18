@@ -157,8 +157,9 @@ To build for x86-64, run the same commands on an x86-64 machine.
 The settings file is `~/.config/mqtt-explorer/config.json`. It holds connection, subscriptions and dashboards.
 On first start, the settings of the Python version (`~/.config/mqtt_explorer.json`) are imported.
 
-* The password is stored only if **Remember** is ticked. The file is created with mode 0600.
-* TLS checks the server against the system CA certificates. For a broker with a self-generated certificate, tick **Accept self-signed**, which appears when TLS is on. The traffic is still encrypted, but the server's identity is not checked, so use this only on a network you trust.
+* Broker settings are on the **Connection** tab; the dot at the right of the tab row shows the connection state, and clicking it opens that tab.
+* The password is stored only if **Remember password** is ticked. The file is created with mode 0600.
+* TLS checks the server against the system CA certificates. For a broker with a self-generated certificate, tick **Accept self-signed certificate**, which appears when TLS is on. The traffic is still encrypted, but the server's identity is not checked, so use this only on a network you trust.
 * Ctrl + / Ctrl − zooms the interface. The zoom level is saved.
 
 ## Limits
