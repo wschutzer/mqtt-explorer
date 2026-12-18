@@ -71,6 +71,9 @@ pub struct App {
     timers: HashMap<u64, f64>,
     /// Debounced sends waiting for their time.
     pending: HashMap<u64, (dashboard::Publish, f64)>,
+    /// Dashboards open as pop-ups or bottom panels.
+    popups: Vec<Popup>,
+    popup_seq: u64,
     share_open: bool,
     share_topic: String,
     share_retain: bool,
@@ -149,6 +152,8 @@ impl App {
             frames: 0,
             timers: HashMap::new(),
             pending: HashMap::new(),
+            popups: Vec::new(),
+            popup_seq: 0,
             share_open: false,
             share_topic: String::new(),
             share_retain: true,
@@ -239,7 +244,7 @@ impl App {
     /// Broker subscriptions = the user's filters + every widget's state topic.
     fn sync_subscriptions(&mut self) {
         let mut want: BTreeMap<String, u8> = self.cfg.subscriptions.clone();
-        for d in &self.cfg.dashboards {
+        for d in self.cfg.dashboards.iter().chain(self.popups.iter().map(|p| &p.dash)) {
             for w in &d.widgets {
                 let t = w.sub_topic.trim();
                 if w.kind.subscribes() && valid_filter(t) {
@@ -326,7 +331,7 @@ impl App {
         let vars = e.take_vars_changed();
         let overrides = e.take_overrides();
         let mut changed = !overrides.is_empty();
-        for w in self.cfg.dashboards.iter().flat_map(|d| d.widgets.iter()) {
+        for w in all_widgets(&self.cfg.dashboards, &self.popups) {
             if w.has_bindings() {
                 let st = self.states.entry(w.id).or_default();
                 if vars || !st.bind_init {
@@ -350,7 +355,7 @@ impl App {
                 _ => true,
             };
             let targets: Vec<&WidgetCfg> =
-                self.cfg.dashboards.iter().flat_map(|d| d.widgets.iter()).filter(|w| w.script_names().any(|n| n == name)).collect();
+                all_widgets(&self.cfg.dashboards, &self.popups).filter(|w| w.script_names().any(|n| n == name)).collect();
             if targets.is_empty() {
                 self.info = format!("Script: no widget called \u{201c}{name}\u{201d}");
             }
@@ -370,6 +375,97 @@ impl App {
         if changed {
             ctx.request_repaint();
         }
+    }
+
+    /// Show a dashboard as a pop-up with its `{params}` filled in.
+    fn open_popup(&mut self, name: &str, params: Vec<(String, String)>, panel: bool) {
+        let Some(template) = self.cfg.dashboards.iter().find(|d| d.name.trim().eq_ignore_ascii_case(name.trim())).cloned() else {
+            self.info = format!("No dashboard called \u{201c}{name}\u{201d} to open");
+            return;
+        };
+        let key = format!("{}|{:?}", template.name, params);
+        if let Some(i) = self.popups.iter().position(|p| p.key == key) {
+            self.popups[i].panel = panel;
+            return;
+        }
+        if self.popups.len() >= 8 {
+            let old = self.popups.remove(0);
+            self.drop_popup_states(&old);
+        }
+        self.popup_seq += 1;
+        let base = dashboard::POPUP_BASE + self.popup_seq * 10_000;
+        let dash = dashboard::instantiate(&template, &params, base);
+        let values: Vec<&str> = params.iter().map(|(_, v)| v.as_str()).collect();
+        let title = if values.is_empty() { template.name.clone() } else { format!("{} \u{2013} {}", template.name, values.join(", ")) };
+        let ids: Vec<u64> = dash.widgets.iter().map(|w| w.id).collect();
+        self.popups.push(Popup { key, name: template.name.clone(), title, dash, panel, seq: self.popup_seq });
+        self.sync_subscriptions();
+        for id in ids {
+            self.seed_widget(id);
+        }
+    }
+
+    fn close_popups(&mut self, name: &str) {
+        let (gone, keep): (Vec<Popup>, Vec<Popup>) =
+            std::mem::take(&mut self.popups).into_iter().partition(|p| name.is_empty() || p.name.eq_ignore_ascii_case(name.trim()));
+        self.popups = keep;
+        for p in &gone {
+            self.drop_popup_states(p);
+        }
+        if !gone.is_empty() {
+            self.sync_subscriptions();
+        }
+    }
+
+    fn drop_popup_states(&mut self, p: &Popup) {
+        for w in &p.dash.widgets {
+            self.states.remove(&w.id);
+            self.pending.remove(&w.id);
+        }
+    }
+
+    /// Bottom panels (before the central panel) or windows (after it).
+    fn show_popups(&mut self, ctx: &egui::Context, panels: bool) {
+        let mut actions = Vec::new();
+        let mut close = Vec::new();
+        for (i, pp) in self.popups.iter_mut().enumerate().filter(|(_, p)| p.panel == panels) {
+            let (cols, height) = dashboard::extent(&pp.dash);
+            let title = pp.title.clone();
+            if panels {
+                egui::TopBottomPanel::bottom(egui::Id::new(("popup", pp.seq)))
+                    .resizable(true)
+                    .default_height((height + 34.0).min(ctx.screen_rect().height() * 0.5))
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(&title);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("\u{2716}").on_hover_text("Close").clicked() {
+                                    close.push(i);
+                                }
+                            });
+                        });
+                        dashboard::show_popup(ui, &mut pp.dash, &mut self.states, &mut actions);
+                    });
+            } else {
+                let mut open = true;
+                egui::Window::new(title)
+                    .id(egui::Id::new(("popup", pp.seq)))
+                    .open(&mut open)
+                    .resizable(true)
+                    .collapsible(true)
+                    .default_size([(cols * 170.0).min(ctx.screen_rect().width() * 0.9), (height + 10.0).min(ctx.screen_rect().height() * 0.8)])
+                    .show(ctx, |ui| dashboard::show_popup(ui, &mut pp.dash, &mut self.states, &mut actions));
+                if !open {
+                    close.push(i);
+                }
+            }
+        }
+        for i in close.into_iter().rev() {
+            let p = self.popups.remove(i);
+            self.drop_popup_states(&p);
+            self.sync_subscriptions();
+        }
+        self.handle_actions(actions);
     }
 
     /// Send debounced values whose time has come.
@@ -399,7 +495,7 @@ impl App {
             e.note_message(&topic, &payload);
         }
         let mut month_updates = Vec::new();
-        for d in &self.cfg.dashboards {
+        for d in self.cfg.dashboards.iter().chain(self.popups.iter().map(|p| &p.dash)) {
             for w in &d.widgets {
                 let f = w.sub_topic.trim();
                 if !f.is_empty() && w.kind.subscribes() && topic_matches(f, &topic) {
@@ -449,7 +545,7 @@ impl App {
 
     /// Give a widget the last value already received on its topic.
     fn seed_widget(&mut self, id: u64) {
-        let Some(w) = self.cfg.dashboards.iter().flat_map(|d| d.widgets.iter()).find(|w| w.id == id) else {
+        let Some(w) = all_widgets(&self.cfg.dashboards, &self.popups).find(|w| w.id == id) else {
             return;
         };
         let filter = w.sub_topic.trim();
@@ -495,6 +591,8 @@ impl App {
                         self.info = format!("Script tried to publish to an invalid topic \u{201c}{topic}\u{201d}");
                     }
                 }
+                ScriptAction::Open { name, params, panel } => self.open_popup(&name, params, panel),
+                ScriptAction::Close(name) => self.close_popups(&name),
                 ScriptAction::Log(text) => {
                     self.log.push_back(format!("{}  [script]  {}", fmt_time(now()), text));
                     while self.log.len() > MAX_LOG_LINES {
@@ -512,7 +610,7 @@ impl App {
         let t = now();
         let mut next_wake = f64::MAX;
         let mut alive = HashSet::new();
-        for d in &self.cfg.dashboards {
+        for d in self.cfg.dashboards.iter().chain(self.popups.iter().map(|p| &p.dash)) {
             for w in &d.widgets {
                 if w.on_timer.trim().is_empty() {
                     continue;
@@ -1472,7 +1570,7 @@ impl App {
         for a in actions {
             match a {
                 DashAction::Publish(mut p) => {
-                    let w = self.cfg.dashboards.iter().flat_map(|d| d.widgets.iter()).find(|w| w.id == p.widget);
+                    let w = all_widgets(&self.cfg.dashboards, &self.popups).find(|w| w.id == p.widget);
                     let debounce = w.map_or(0, |w| w.debounce_ms);
                     if debounce > 0 && !p.due && !p.long {
                         // Keep only the latest value; send it once things settle.
@@ -1514,6 +1612,7 @@ impl App {
                     self.seed_widget(id);
                 }
                 DashAction::Info(s) => self.info = s,
+                DashAction::Open { name, params, panel } => self.open_popup(&name, params, panel),
             }
         }
         if subs {
@@ -1539,6 +1638,7 @@ impl eframe::App for App {
 
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| self.tab_bar(ui));
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
+        self.show_popups(ctx, true);
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Explorer => self.explorer(ui),
             Tab::Dashboard => self.dashboard(ui),
@@ -1548,6 +1648,7 @@ impl eframe::App for App {
         let mut actions = Vec::new();
         dashboard::editor_window(ctx, &mut self.dui, &mut self.cfg.dashboards, &mut self.states, &mut actions);
         self.handle_actions(actions);
+        self.show_popups(ctx, false);
         self.flush_pending(ctx);
         self.script_effects(ctx);
         self.flush_script_actions();
@@ -1574,7 +1675,7 @@ impl eframe::App for App {
         }
         // Chart and energy history: every two minutes, and on the way out.
         if closing || now() - self.last_history_save > 120.0 {
-            let widgets: Vec<&dashboard::WidgetCfg> = self.cfg.dashboards.iter().flat_map(|d| d.widgets.iter()).collect();
+            let widgets: Vec<&dashboard::WidgetCfg> = all_widgets(&self.cfg.dashboards, &self.popups).collect();
             dashboard::save_history(&widgets, &mut self.states);
             self.last_history_save = now();
         }
@@ -1584,6 +1685,22 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
     }
+}
+
+/// A dashboard shown as a pop-up window or a bottom panel.
+struct Popup {
+    /// Template name + parameters: opening the same one again reuses it.
+    key: String,
+    name: String,
+    title: String,
+    dash: Dashboard,
+    panel: bool,
+    seq: u64,
+}
+
+/// Every widget: the dashboards' and the pop-ups'.
+fn all_widgets<'a>(dashboards: &'a [Dashboard], popups: &'a [Popup]) -> impl Iterator<Item = &'a WidgetCfg> {
+    dashboards.iter().chain(popups.iter().map(|p| &p.dash)).flat_map(|d| d.widgets.iter())
 }
 
 /// Hand a message to a widget, through its "on receive" and "on display" scripts.

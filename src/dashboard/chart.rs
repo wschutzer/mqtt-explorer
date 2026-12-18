@@ -446,7 +446,7 @@ fn history_path(id: u64) -> PathBuf {
 
 /// Does this widget keep anything on disk?
 pub fn persists(cfg: &WidgetCfg) -> bool {
-    (cfg.kind == Kind::Chart && cfg.persist) || cfg.kind == Kind::Energy
+    cfg.id < POPUP_BASE && ((cfg.kind == Kind::Chart && cfg.persist) || cfg.kind == Kind::Energy)
 }
 
 #[derive(Serialize, Deserialize, Default)]

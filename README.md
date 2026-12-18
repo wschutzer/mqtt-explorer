@@ -97,6 +97,11 @@ The dashboard subscribes to widget topics automatically, in addition to your own
   * **Move to ▸** another dashboard.
   * **Group**: grouped widgets are selected and moved together, show a frame with the group's name, and scripts reach them all as `widgets.<group>` (e.g. `widgets.group1.visible = false`).
 
+**Free layout** (a toolbar checkbox, per dashboard) lets widgets sit anywhere and in any size, in steps of a quarter cell by default (**Snap**; 0 turns snapping off). Widgets may overlap: **To front** and **To back** set which is drawn on top. The grid positions are kept, so turning free layout off brings the grid back.
+Each widget has an **Opacity**; Image widgets can also be **rotated**. Other widgets can't be rotated (egui can only rotate pictures and text, not controls you click).
+
+**Pop-up dashboards:** a push button can open another dashboard, as a window or as a panel at the bottom, instead of sending a message (**Opens dashboard** in its settings). Its **Parameters** (`name=value`, one per line) fill in `{name}` in that dashboard's topics, titles and scripts, so one "Room" dashboard with `home/{room}/temp` serves every room. Scripts can do the same: `app.openDashboard('Room', {room: 'kitchen'})`, `app.openDashboard('Room', {room: 'hall'}, true)` for a bottom panel, and `app.closeDashboard('Room')` (or `app.closeDashboard()` for all). Opening the same dashboard with the same parameters again reuses the open one. Pop-up widgets don't keep chart history.
+
 **Snapshots…** saves all dashboards under a name and restores them later.
 Restoring first takes a snapshot of the current dashboards, so it can be undone.
 Snapshots are also taken automatically when the program starts (if anything changed) and before a dashboard is deleted or replaced; the newest 8 automatic ones are kept, in `~/.config/mqtt-explorer/snapshots/`.

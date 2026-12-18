@@ -487,6 +487,15 @@ pub(super) fn icon_button(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, o
     }
 }
 
+/// A push button click: open a dashboard, or send the payload.
+fn click(cfg: &WidgetCfg, out: &mut Vec<DashAction>) {
+    if cfg.open_dashboard.trim().is_empty() {
+        send_raw(cfg, &cfg.on_payload, out);
+    } else {
+        out.push(DashAction::Open { name: cfg.open_dashboard.trim().to_string(), params: parse_pairs(&cfg.open_params), panel: cfg.open_panel });
+    }
+}
+
 /// Push button presses: momentary, click, and long press.
 pub(super) fn button_press(ui: &egui::Ui, resp: &egui::Response, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashAction>, now: f64) {
     let down = resp.is_pointer_button_down_on();
@@ -499,7 +508,7 @@ pub(super) fn button_press(ui: &egui::Ui, resp: &egui::Response, cfg: &WidgetCfg
     }
     if !cfg.has_long_press() {
         if resp.clicked() {
-            send_raw(cfg, &cfg.on_payload, out);
+            click(cfg, out);
         }
         return;
     }
@@ -519,7 +528,7 @@ pub(super) fn button_press(ui: &egui::Ui, resp: &egui::Response, cfg: &WidgetCfg
         ui.painter().rect_filled(bar, CornerRadius::same(1), Color32::WHITE.gamma_multiply(0.8));
     } else if st.press_t0.take().is_some() {
         if !std::mem::take(&mut st.long_fired) && (resp.clicked() || resp.hovered()) {
-            send_raw(cfg, &cfg.on_payload, out);
+            click(cfg, out);
         }
     }
 }

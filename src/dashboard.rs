@@ -467,6 +467,19 @@ pub struct WidgetCfg {
     pub debounce_ms: u32,
     /// Group name: grouped widgets are selected and moved together.
     pub group: String,
+    /// Free layout: position and size in cells (fractions allowed).
+    pub fx: f32,
+    pub fy: f32,
+    pub fw: f32,
+    pub fh: f32,
+    /// 0..1
+    pub opacity: f32,
+    /// Image widgets: degrees clockwise.
+    pub rotation: f32,
+    /// Push button: open this dashboard as a pop-up (or a bottom panel) with these parameters.
+    pub open_dashboard: String,
+    pub open_params: String,
+    pub open_panel: bool,
     pub timer_secs: f64,
     pub color: [u8; 3],
 }
@@ -578,6 +591,15 @@ impl Default for WidgetCfg {
             bind_text: String::new(),
             debounce_ms: 0,
             group: String::new(),
+            fx: 0.0,
+            fy: 0.0,
+            fw: 0.0,
+            fh: 0.0,
+            opacity: 1.0,
+            rotation: 0.0,
+            open_dashboard: String::new(),
+            open_params: String::new(),
+            open_panel: false,
             on_timer: String::new(),
             timer_secs: 10.0,
             color: [0x25, 0x8c, 0xd9],
@@ -830,6 +852,9 @@ pub struct Dashboard {
     pub follow: bool,
     /// Color scheme key ("" = the theme's colors).
     pub scheme: String,
+    /// Free layout (widgets placed anywhere, may overlap) and its snap step in cells (0 = off).
+    pub free: bool,
+    pub snap: f32,
 }
 
 impl Default for Dashboard {
@@ -842,6 +867,8 @@ impl Default for Dashboard {
             source_topic: String::new(),
             follow: false,
             scheme: String::new(),
+            free: false,
+            snap: 0.25,
         }
     }
 }
@@ -1341,6 +1368,8 @@ pub enum DashAction {
     /// Fill a new/edited widget from messages already received.
     Seed(u64),
     Info(String),
+    /// Show a dashboard as a pop-up (or bottom panel), `{name}` replaced by the parameters.
+    Open { name: String, params: Vec<(String, String)>, panel: bool },
 }
 
 fn send_raw(cfg: &WidgetCfg, payload: &str, out: &mut Vec<DashAction>) {
@@ -1581,6 +1610,16 @@ fn toolbar(
             })
             .response
             .on_hover_text("Widgets in the default blue take the scheme's color");
+            let d = &mut dashboards[*current];
+            if ui.checkbox(&mut d.free, "Free layout").on_hover_text("Place and size widgets anywhere (they may overlap); the grid layout is kept for when you switch back").changed() {
+                out.push(DashAction::Changed);
+            }
+            if d.free {
+                ui.label("Snap");
+                if ui.add(egui::DragValue::new(&mut d.snap).range(0.0..=1.0).speed(0.05).suffix(" cell")).on_hover_text("0 = no snapping").changed() {
+                    out.push(DashAction::Changed);
+                }
+            }
             ui.separator();
             selection_tools(ui, dui, dashboards, *current, next_id, out);
         }
@@ -1689,7 +1728,46 @@ fn toolbar(
 
 const GAP: f32 = 8.0;
 
+/// Widgets of pop-up dashboards get ids from here on (never saved).
+pub const POPUP_BASE: u64 = 1 << 40;
+
+/// Row count and column count of a dashboard, for sizing a pop-up.
+pub fn extent(d: &Dashboard) -> (f32, f32) {
+    let rows = if d.free {
+        d.widgets.iter().map(|w| w.fy + w.fh).fold(1.0, f32::max)
+    } else {
+        d.widgets.iter().map(|w| (w.row + w.h) as f32).fold(1.0, f32::max)
+    };
+    (d.columns.max(1) as f32, rows * (d.row_height.max(40.0) + GAP))
+}
+
 #[allow(clippy::too_many_arguments)]
+/// A dashboard for a pop-up: `{name}` replaced by the parameters in every
+/// text of every widget, and run-time ids from `base_id` on.
+pub fn instantiate(template: &Dashboard, params: &[(String, String)], base_id: u64) -> Dashboard {
+    let mut json = serde_json::to_string(template).unwrap_or_default();
+    for (k, v) in params {
+        // Inside JSON strings: escape the value the way JSON does.
+        let esc = serde_json::to_string(v).unwrap_or_default();
+        let esc = &esc[1..esc.len().saturating_sub(1).max(1)];
+        json = json.replace(&format!("{{{}}}", k.trim()), esc);
+    }
+    let mut d: Dashboard = serde_json::from_str(&json).unwrap_or_else(|_| template.clone());
+    for (i, w) in d.widgets.iter_mut().enumerate() {
+        w.id = base_id + i as u64;
+        w.persist = false;
+        w.month_base = None;
+    }
+    d
+}
+
+/// A pop-up dashboard: the grid, not editable.
+pub fn show_popup(ui: &mut egui::Ui, dash: &mut Dashboard, states: &mut HashMap<u64, WState>, out: &mut Vec<DashAction>) {
+    let mut dui = DashUi::default();
+    let mut next_id = 0;
+    grid(ui, &mut dui, dash, usize::MAX, states, &mut next_id, out);
+}
+
 fn copy_selection(ctx: &egui::Context, dui: &mut DashUi, dash: &Dashboard, out: &mut Vec<DashAction>) {
     let ws: Vec<WidgetCfg> = dash.widgets.iter().filter(|w| dui.selected.contains(&w.id)).cloned().collect();
     if ws.is_empty() {
@@ -1779,6 +1857,22 @@ fn selection_tools(ui: &mut egui::Ui, dui: &mut DashUi, dashboards: &mut [Dashbo
             }
         });
     }
+    if dashboards[current].free {
+        if ui.button("To front").on_hover_text("Draw the selection above the others").clicked() {
+            let ws = &mut dashboards[current].widgets;
+            let (mut sel, rest): (Vec<WidgetCfg>, Vec<WidgetCfg>) = ws.drain(..).partition(|w| dui.selected.contains(&w.id));
+            *ws = rest;
+            ws.append(&mut sel);
+            out.push(DashAction::Changed);
+        }
+        if ui.button("To back").clicked() {
+            let ws = &mut dashboards[current].widgets;
+            let (mut sel, rest): (Vec<WidgetCfg>, Vec<WidgetCfg>) = ws.drain(..).partition(|w| dui.selected.contains(&w.id));
+            sel.extend(rest);
+            *ws = sel;
+            out.push(DashAction::Changed);
+        }
+    }
     if ui.button("Select none").clicked() {
         dui.selected.clear();
     }
@@ -1799,7 +1893,17 @@ fn grid(
     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
         let width = ui.available_width();
         let cell_w = ((width - GAP * (cols - 1) as f32) / cols as f32).max(40.0);
-        let mut rows = dash.widgets.iter().map(|w| w.row + w.h).max().unwrap_or(1);
+        if dash.free {
+            // Widgets placed before the free layout start where the grid had them.
+            for w in dash.widgets.iter_mut().filter(|w| w.fw <= 0.0 || w.fh <= 0.0) {
+                (w.fx, w.fy, w.fw, w.fh) = (w.col as f32, w.row as f32, w.w as f32, w.h as f32);
+            }
+        }
+        let mut rows = if dash.free {
+            dash.widgets.iter().map(|w| (w.fy + w.fh).ceil() as u32).max().unwrap_or(1)
+        } else {
+            dash.widgets.iter().map(|w| w.row + w.h).max().unwrap_or(1)
+        };
         if dui.edit_mode {
             rows += 2;
         }
@@ -1828,6 +1932,22 @@ fn grid(
             let ww = w.w.clamp(1, cols);
             (w.col.min(cols - ww), w.row, ww, w.h.max(1))
         };
+        let free = dash.free;
+        // Free layout: cell units to screen.
+        let free_rect = move |x: f32, y: f32, w: f32, h: f32| {
+            Rect::from_min_size(
+                origin + vec2(x * (cell_w + GAP), y * (rh + GAP)),
+                vec2((w * (cell_w + GAP) - GAP).max(20.0), (h * (rh + GAP) - GAP).max(20.0)),
+            )
+        };
+        let place = move |w: &WidgetCfg| {
+            if free {
+                free_rect(w.fx, w.fy, w.fw, w.fh)
+            } else {
+                let (c, r, ww, hh) = fit(w);
+                cell(c, r, ww, hh)
+            }
+        };
 
         if dui.edit_mode {
             let stroke = Stroke::new(1.0_f32, ui.visuals().weak_text_color().gamma_multiply(0.35));
@@ -1846,8 +1966,7 @@ fn grid(
         if dui.edit_mode {
             let mut groups: HashMap<&str, Rect> = HashMap::new();
             for w in dash.widgets.iter().filter(|w| !w.group.is_empty()) {
-                let (c, r, ww, hh) = fit(w);
-                let rect = cell(c, r, ww, hh);
+                let rect = place(w);
                 groups.entry(w.group.as_str()).and_modify(|u| *u = u.union(rect)).or_insert(rect);
             }
             let col = ui.visuals().selection.stroke.color.gamma_multiply(0.7);
@@ -1858,8 +1977,8 @@ fn grid(
             }
         }
         for w in &dash.widgets {
-            let (c, r, ww, hh) = fit(w);
-            let rect = cell(c, r, ww, hh);
+            let rect = place(w);
+            let opacity = w.opacity.clamp(0.05, 1.0);
             let dragging_this = dui.drag.as_ref().is_some_and(|d| d.id == w.id);
             let st = states.entry(w.id).or_default();
             let hidden = st.b_visible == Some(false);
@@ -1867,7 +1986,13 @@ fn grid(
                 continue;
             }
             if !w.kind.frameless() || dui.edit_mode {
-                card(ui, rect, dragging_this, scheme_card);
+                let fill = scheme_card.map(|c| c.gamma_multiply(opacity)).or_else(|| {
+                    (opacity < 1.0).then(|| {
+                        let v = ui.visuals();
+                        (if v.dark_mode { v.faint_bg_color.gamma_multiply(1.6) } else { v.extreme_bg_color }).gamma_multiply(opacity)
+                    })
+                });
+                card(ui, rect, dragging_this, fill);
             }
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -1882,6 +2007,9 @@ fn grid(
             if hidden {
                 // Edit mode shows hidden widgets faintly.
                 child.multiply_opacity(0.35);
+            }
+            if opacity < 1.0 {
+                child.multiply_opacity(opacity.max(0.2));
             }
             let accent = if w.color == manage::DEFAULT_COLOR { scheme_accent } else { None };
             body(&mut child, w, st, out, now, accent);
@@ -1957,8 +2085,52 @@ fn grid(
             }
         }
 
-        // Moving / resizing in progress.
-        if let Some(op) = &dui.drag {
+        // Moving / resizing in progress (free layout).
+        if let (true, Some(op)) = (free, &dui.drag) {
+            let released = !ui.input(|i| i.pointer.primary_down());
+            let pointer = ui.ctx().pointer_interact_pos();
+            let snap = |v: f32| if dash.snap > 0.0 { (v / dash.snap).round() * dash.snap } else { v };
+            if let (Some(p), Some(w)) = (pointer, dash.widgets.iter().find(|w| w.id == op.id)) {
+                let cw = cell_w + GAP;
+                let ch = rh + GAP;
+                let id = w.id;
+                let mut moves: Vec<(u64, (f32, f32, f32, f32))> = Vec::new();
+                if op.resize {
+                    let nw = snap((p.x - (origin.x + w.fx * cw) + GAP) / cw).clamp(0.5, (cols as f32 - w.fx).max(0.5));
+                    let nh = snap((p.y - (origin.y + w.fy * ch) + GAP) / ch).clamp(0.3, 40.0);
+                    moves.push((id, (w.fx, w.fy, nw, nh)));
+                } else {
+                    let tl = p - op.grab - origin;
+                    let nx = snap(tl.x / cw).clamp(0.0, (cols as f32 - w.fw).max(0.0));
+                    let ny = snap(tl.y / ch).max(0.0);
+                    let (dx, dy) = (nx - w.fx, ny - w.fy);
+                    for m in manage::group_of(dash, id) {
+                        if let Some(o) = dash.widgets.iter().find(|o| o.id == m) {
+                            moves.push((m, ((o.fx + dx).clamp(0.0, (cols as f32 - o.fw).max(0.0)), (o.fy + dy).max(0.0), o.fw, o.fh)));
+                        }
+                    }
+                }
+                let color = ui.visuals().selection.stroke.color;
+                for (_, t) in &moves {
+                    let ghost = free_rect(t.0, t.1, t.2, t.3);
+                    ui.painter().rect_filled(ghost, CornerRadius::same(8), color.gamma_multiply(0.15));
+                    ui.painter().rect_stroke(ghost, CornerRadius::same(8), Stroke::new(2.0_f32, color), StrokeKind::Inside);
+                }
+                if released {
+                    for (m, t) in moves {
+                        if let Some(o) = dash.widgets.iter_mut().find(|o| o.id == m) {
+                            (o.fx, o.fy, o.fw, o.fh) = t;
+                        }
+                    }
+                    out.push(DashAction::Changed);
+                    dui.drag = None;
+                }
+            } else {
+                dui.drag = None;
+            }
+        }
+        // Moving / resizing in progress (grid).
+        if let (false, Some(op)) = (free, &dui.drag) {
             let released = !ui.input(|i| i.pointer.primary_down());
             let pointer = ui.ctx().pointer_interact_pos();
             if let (Some(p), Some(w)) = (pointer, dash.widgets.iter().find(|w| w.id == op.id)) {
@@ -2035,6 +2207,9 @@ fn grid(
                 copy.id = *next_id;
                 *next_id += 1;
                 (copy.col, copy.row) = dash.free_slot(copy.w, copy.h, copy.id);
+                copy.fx = (copy.fx + 0.25).min((cols as f32 - copy.fw).max(0.0));
+                copy.fy += 0.25;
+                copy.group.clear();
                 let new_id = copy.id;
                 dash.widgets.push(copy);
                 out.push(DashAction::Seed(new_id));
@@ -3894,6 +4069,14 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
     }
     text_row(ui, "Script name", &mut c.name, "optional: widgets.<name> in scripts, e.g. pump");
     text_row(ui, "Group", &mut c.group, "optional: widgets with the same group move together");
+    ui.label("Opacity");
+    ui.horizontal(|ui| {
+        ui.add(egui::Slider::new(&mut c.opacity, 0.2..=1.0).fixed_decimals(2));
+        if c.kind == Kind::Image {
+            ui.add(egui::DragValue::new(&mut c.rotation).range(-360.0..=360.0).suffix("\u{b0}").prefix("rotate "));
+        }
+    });
+    ui.end_row();
 
     match c.kind {
         Kind::Knob | Kind::ArcSlider | Kind::Range | Kind::Stepper | Kind::Checkbox | Kind::Joystick | Kind::Date | Kind::Time => {
@@ -3925,6 +4108,16 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
                 text_row(ui, "Release payload", &mut c.off_payload, "sent when released");
             } else {
                 text_row(ui, "Long-press payload", &mut c.long_payload, "optional: sent instead when held down");
+                text_row(ui, "Opens dashboard", &mut c.open_dashboard, "optional: name of a dashboard to show as a pop-up");
+                if !c.open_dashboard.trim().is_empty() {
+                    multi_row(ui, "Parameters", &mut c.open_params, "name=value, one per line; {name} in that\ndashboard's topics and titles is replaced, e.g.\nroom=kitchen");
+                    ui.label("Show as");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut c.open_panel, false, "Window");
+                        ui.radio_value(&mut c.open_panel, true, "Panel at the bottom");
+                    });
+                    ui.end_row();
+                }
                 ui.label("Long press");
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut c.long_ms).range(200..=5000).suffix(" ms"));

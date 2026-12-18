@@ -48,6 +48,10 @@ const MAX_LAST_TOPICS: usize = 5000;
 pub enum ScriptAction {
     Publish { topic: String, payload: String, retain: bool, qos: u8 },
     Log(String),
+    /// `app.openDashboard(name, {param: value}, asPanel)`
+    Open { name: String, params: Vec<(String, String)>, panel: bool },
+    /// `app.closeDashboard(name)` ("" = all pop-ups)
+    Close(String),
 }
 
 /// Input and output of one script run.
@@ -100,7 +104,15 @@ globalThis.app = {
         set: function (t, k, v) { t[k] = v; __varsChanged(); return true; },
         deleteProperty: function (t, k) { delete t[k]; __varsChanged(); return true; }
     }),
-    setVar: function (k, v) { app.vars[k] = v; }
+    setVar: function (k, v) { app.vars[k] = v; },
+    openDashboard: function (name, params, asPanel) {
+        var p = {};
+        if (params && typeof params === "object") {
+            for (var k in params) p[k] = (typeof params[k] === "object") ? JSON.stringify(params[k]) : String(params[k]);
+        }
+        __open(String(name), JSON.stringify(p), !!asPanel);
+    },
+    closeDashboard: function (name) { __close(name === undefined ? "" : String(name)); }
 };
 globalThis.__parse = function (s) {
     if (s === undefined || s === null) return null;
@@ -190,6 +202,23 @@ impl Engine {
                     if sh.overrides.len() < 10_000 {
                         sh.overrides.push((name, prop, json));
                     }
+                })?,
+            )?;
+            let s = shared.clone();
+            g.set(
+                "__open",
+                Function::new(ctx.clone(), move |name: String, params: String, panel: bool| {
+                    let params: Vec<(String, String)> = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&params)
+                        .map(|m| m.into_iter().map(|(k, v)| (k, v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect())
+                        .unwrap_or_default();
+                    s.borrow_mut().actions.push(ScriptAction::Open { name, params, panel });
+                })?,
+            )?;
+            let s = shared.clone();
+            g.set(
+                "__close",
+                Function::new(ctx.clone(), move |name: String| {
+                    s.borrow_mut().actions.push(ScriptAction::Close(name));
                 })?,
             )?;
             let s = shared.clone();

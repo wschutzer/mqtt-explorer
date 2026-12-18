@@ -486,9 +486,31 @@ pub(super) fn image_view(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState) {
     let vis = ui.visuals();
     if let Some(t) = &st.image_tex {
         let s = t.size_vec2();
-        let k = (rect.width() / s.x).min(rect.height() / s.y);
-        let r = Rect::from_center_size(rect.center(), s * k);
-        p.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        let a = cfg.rotation.to_radians();
+        let (sin, cos) = (a.sin().abs(), a.cos().abs());
+        // Fit the rotated image's bounding box.
+        let bb = vec2(s.x * cos + s.y * sin, s.x * sin + s.y * cos);
+        let k = (rect.width() / bb.x).min(rect.height() / bb.y);
+        if cfg.rotation.rem_euclid(360.0) == 0.0 {
+            let r = Rect::from_center_size(rect.center(), s * k);
+            p.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        } else {
+            let c = rect.center();
+            let half = s * k / 2.0;
+            let rot = |v: egui::Vec2| c + vec2(v.x * a.cos() - v.y * a.sin(), v.x * a.sin() + v.y * a.cos());
+            let mut m = egui::Mesh::with_texture(t.id());
+            for (v, uv) in [
+                (vec2(-half.x, -half.y), pos2(0.0, 0.0)),
+                (vec2(half.x, -half.y), pos2(1.0, 0.0)),
+                (vec2(half.x, half.y), pos2(1.0, 1.0)),
+                (vec2(-half.x, half.y), pos2(0.0, 1.0)),
+            ] {
+                m.vertices.push(egui::epaint::Vertex { pos: rot(v), uv, color: Color32::WHITE });
+            }
+            m.add_triangle(0, 1, 2);
+            m.add_triangle(0, 2, 3);
+            p.add(Shape::mesh(m));
+        }
     }
     if let Some(e) = &st.image_err {
         let g = p.layout(format!("\u{26a0} {e}"), FontId::proportional(12.0), vis.error_fg_color, rect.width() - 8.0);
