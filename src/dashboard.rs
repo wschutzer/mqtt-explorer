@@ -3757,19 +3757,13 @@ fn draw_thermometer_h(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &Widget
 
     let text = val.map(|v| cfg.present(&fmt_num(v, cfg.decimals))).unwrap_or_else(|| "\u{2014}".into());
     let text_color = if frac.is_some() && cfg.gradient { fill } else { vis.strong_text_color() };
-    // Short cards: the value goes to the right of the tube instead of above it.
-    let compact = rect.height() < 80.0;
-    let (area, tube_end) = if compact {
-        let size = (rect.height() * 0.32).clamp(11.0, 20.0);
-        let g = p.layout_no_wrap(text, FontId::proportional(size), text_color);
-        let x = rect.right() - g.size().x - 2.0;
-        p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, text_color);
-        (rect, x - 8.0)
-    } else {
-        let size = (rect.height() * 0.22).clamp(12.0, 26.0);
-        p.text(pos2(rect.center().x, rect.top()), Align2::CENTER_TOP, text, FontId::proportional(size), text_color);
-        (Rect::from_min_max(pos2(rect.left(), rect.top() + size + 6.0), rect.max), rect.right() - 2.0)
-    };
+    // Value on top, the drawing right under it.
+    let size = (rect.height() * 0.22).clamp(12.0, 26.0);
+    let g = p.layout_no_wrap(text, FontId::proportional(size), text_color);
+    let text_h = g.size().y;
+    p.galley(pos2(rect.center().x - g.size().x / 2.0, rect.top()), g, text_color);
+    let area = Rect::from_min_max(pos2(rect.left(), rect.top() + text_h + 1.0), rect.max);
+    let tube_end = rect.right() - 2.0;
     if area.height() < 12.0 || tube_end - area.left() < 50.0 {
         return;
     }
@@ -3779,15 +3773,19 @@ fn draw_thermometer_h(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &Widget
     let mut labels = ticks > 0;
     let need = |tw: f32, ticks: bool, labels: bool| {
         let font = (tw * 0.75).clamp(8.0, 12.0);
-        2.0 * (tw * 0.95 + 2.5) + if ticks { tw * 0.6 + 3.0 } else { 0.0 } + if labels { font * 1.25 + 2.0 } else { 0.0 }
+        // Above the centre: the bulb. Below: the bulb, or the tube with the
+        // scale under it (the scale starts right of the bulb).
+        let bulb = tw * 0.95 + 2.5;
+        let scale = tw / 2.0 + if ticks { tw * 0.6 + 3.0 } else { 0.0 } + if labels { font * 1.25 + 2.0 } else { 0.0 };
+        bulb + bulb.max(scale)
     };
     let max_w = (area.width() * 0.05).clamp(8.0, 18.0);
     let fits = |ticks: bool, labels: bool| {
         let mut tw = max_w;
-        while tw > 4.0 && need(tw, ticks, labels) > area.height() {
+        while tw > 4.5 && need(tw, ticks, labels) > area.height() {
             tw -= 0.5;
         }
-        (need(tw, ticks, labels) <= area.height() && tw >= 6.0).then_some(tw)
+        (need(tw, ticks, labels) <= area.height() && tw >= 4.5).then_some(tw)
     };
     let tube_w = match (fits(ticks > 0, labels), fits(ticks > 0, false), fits(false, false)) {
         (Some(tw), _, _) => tw,
