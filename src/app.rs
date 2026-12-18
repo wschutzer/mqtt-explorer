@@ -64,6 +64,8 @@ pub struct App {
     dui: DashUi,
     next_id: u64,
     engine: Option<Engine>,
+    /// Topic column width for the current set of visible rows.
+    name_w_cache: (u64, f32),
     /// Next run time of each widget's timer script.
     timers: HashMap<u64, f64>,
     share_open: bool,
@@ -136,6 +138,7 @@ impl App {
             dui: DashUi::default(),
             next_id,
             engine,
+            name_w_cache: (u64::MAX, 0.0),
             timers: HashMap::new(),
             share_open: false,
             share_topic: String::new(),
@@ -907,9 +910,30 @@ impl App {
 
     fn tree_view(&mut self, ui: &mut egui::Ui) {
         let full = ui.available_rect_before_wrap();
-        let count_w = 56.0;
-        let time_w = 96.0;
-        let name_w = ((full.width() - count_w - time_w) * 0.45).max(80.0);
+        // Narrow panel: drop "Last seen", then "Msgs" (both are in Details).
+        let show_time = full.width() >= 420.0;
+        let show_count = full.width() >= 300.0;
+        let count_w = if show_count { 56.0 } else { 0.0 };
+        let time_w = if show_time { 96.0 } else { 0.0 };
+        let font = FontId::proportional(14.0);
+        // Topic column: as wide as the widest visible name (with its indent),
+        // at least 80 px, leaving 70 px for the value.
+        let gen = self.tree.rows_gen.wrapping_add(self.tree.rows().len() as u64);
+        if self.name_w_cache.0 != gen {
+            let rows = self.tree.rows().to_vec();
+            let widest = ui.fonts(|f| {
+                rows.iter()
+                    .map(|&i| {
+                        let n = &self.tree.nodes[i];
+                        4.0 + 16.0 * n.depth as f32 + 16.0
+                            + f.layout_no_wrap(n.name.clone(), font.clone(), Color32::WHITE).size().x
+                    })
+                    .fold(0.0f32, f32::max)
+            });
+            self.name_w_cache = (gen, widest + 10.0);
+        }
+        let room = (full.width() - count_w - time_w).max(0.0);
+        let name_w = self.name_w_cache.1.clamp(80.0, (room - 76.0).max(80.0));
         let cols = move |r: Rect| {
             let a = r.left();
             let n = Rect::from_min_max(pos2(a, r.top()), pos2(a + name_w, r.bottom()));
@@ -926,8 +950,12 @@ impl App {
         let p = ui.painter();
         p.text(pos2(n.left() + 4.0, n.center().y), Align2::LEFT_CENTER, "Topic", hf.clone(), hc);
         p.text(pos2(v.left(), v.center().y), Align2::LEFT_CENTER, "Last value", hf.clone(), hc);
-        p.text(pos2(c.right(), c.center().y), Align2::RIGHT_CENTER, "Msgs", hf.clone(), hc);
-        p.text(pos2(t.left(), t.center().y), Align2::LEFT_CENTER, "Last seen", hf, hc);
+        if show_count {
+            p.text(pos2(c.right(), c.center().y), Align2::RIGHT_CENTER, "Msgs", hf.clone(), hc);
+        }
+        if show_time {
+            p.text(pos2(t.left(), t.center().y), Align2::LEFT_CENTER, "Last seen", hf, hc);
+        }
         p.line_segment([hr.left_bottom(), hr.right_bottom()], ui.visuals().widgets.noninteractive.bg_stroke);
 
         let n_rows = self.tree.rows().len();
@@ -962,14 +990,23 @@ impl App {
                     p.add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
                 }
                 let name_color = if node.count > 0 { fg } else { fg.gamma_multiply(0.7) };
-                let font = FontId::proportional(14.0);
-                p.with_clip_rect(n).text(pos2(arrow.right() + 4.0, n.center().y), Align2::LEFT_CENTER, &node.name, font.clone(), name_color);
+                // Names that do not fit end in "…", never silently cut.
+                let x0 = arrow.right() + 4.0;
+                let mut job = egui::text::LayoutJob::simple_singleline(node.name.clone(), font.clone(), name_color);
+                job.wrap = egui::text::TextWrapping::truncate_at_width((n.right() - x0 - 2.0).max(8.0));
+                let galley = ui.fonts(|f| f.layout_job(job));
+                p.galley(pos2(x0, n.center().y - galley.size().y / 2.0), galley, name_color);
+                let resp = resp.on_hover_text_at_pointer(&node.path);
                 if node.count > 0 {
                     let mono = FontId::monospace(12.5);
                     let weak = if selected == Some(idx) { fg } else { vis.weak_text_color() };
                     p.with_clip_rect(v).text(pos2(v.left(), v.center().y), Align2::LEFT_CENTER, &node.preview, mono.clone(), fg);
-                    p.text(pos2(c.right(), c.center().y), Align2::RIGHT_CENTER, node.count.to_string(), mono.clone(), weak);
-                    p.with_clip_rect(t).text(pos2(t.left(), t.center().y), Align2::LEFT_CENTER, &node.time, mono, weak);
+                    if show_count {
+                        p.text(pos2(c.right(), c.center().y), Align2::RIGHT_CENTER, node.count.to_string(), mono.clone(), weak);
+                    }
+                    if show_time {
+                        p.with_clip_rect(t).text(pos2(t.left(), t.center().y), Align2::LEFT_CENTER, &node.time, mono, weak);
+                    }
                 }
                 if resp.clicked() {
                     let on_arrow = resp.interact_pointer_pos().is_some_and(|q| q.x <= arrow.right() + 2.0);

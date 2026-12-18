@@ -39,6 +39,8 @@ pub struct TopicTree {
     rows: Vec<usize>,
     rows_dirty: bool,
     filter: String,
+    /// Bumped whenever the visible rows change (lets the view cache layout).
+    pub rows_gen: u64,
 }
 
 impl TopicTree {
@@ -156,6 +158,7 @@ impl TopicTree {
                 }
             }
             self.rows = rows;
+            self.rows_gen += 1;
         }
         &self.rows
     }
