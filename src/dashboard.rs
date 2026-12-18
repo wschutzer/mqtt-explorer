@@ -38,10 +38,11 @@ pub enum Kind {
     Color,
     Chart,
     Log,
+    Energy,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 17] = [
+    pub const ALL: [Kind; 18] = [
         Kind::Button,
         Kind::Switch,
         Kind::Slider,
@@ -51,6 +52,7 @@ impl Kind {
         Kind::Meter,
         Kind::Digital,
         Kind::BarMeter,
+        Kind::Energy,
         Kind::Progress,
         Kind::Led,
         Kind::TextInput,
@@ -80,6 +82,7 @@ impl Kind {
             Kind::Color => "Color picker",
             Kind::Chart => "Line chart",
             Kind::Log => "Message log",
+            Kind::Energy => "Energy meter (kWh counter)",
         }
     }
 
@@ -96,12 +99,37 @@ impl Kind {
 
     fn default_size(self) -> (u32, u32) {
         match self {
-            Kind::Chart | Kind::Log => (2, 2),
+            Kind::Chart | Kind::Log | Kind::Energy => (2, 2),
             Kind::Gauge | Kind::Thermometer | Kind::Meter => (1, 2),
             Kind::Radio | Kind::TextInput => (2, 1),
             _ => (1, 1),
         }
     }
+}
+
+/// Where this month's consumption is counted from.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct MonthBase {
+    /// "2026-12"
+    pub month: String,
+    /// Meter total at the start of the month.
+    pub value: f64,
+    /// False when the program first saw the meter after the month began
+    /// (the total then counts from `since`).
+    pub exact: bool,
+    pub since: f64,
+    /// Latest reading, so the next month can start from it.
+    pub last: f64,
+}
+
+fn month_key(ts: f64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(ts as i64, 0)
+        .single()
+        .map(|d| d.format("%Y-%m").to_string())
+        .unwrap_or_default()
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -189,6 +217,17 @@ pub struct WidgetCfg {
     pub peak_hold: bool,
     /// Digital readout: show min / max since the program started.
     pub show_minmax: bool,
+    /// Energy meter: whole-number drums (decimals are the red drums).
+    pub digits: u32,
+    /// Energy meter: spinning disc showing the current power.
+    pub show_disc: bool,
+    /// Energy meter: show this month's total too.
+    pub show_month: bool,
+    /// Energy meter: topic with the monthly total (empty = worked out from the total).
+    pub month_topic: String,
+    pub month_json_path: String,
+    /// Energy meter: total at the start of the month (kept in the settings).
+    pub month_base: Option<MonthBase>,
     /// JavaScript run for every incoming message (see script.rs).
     pub on_receive: String,
     /// JavaScript run after a value arrived, to change how it is shown.
@@ -244,6 +283,12 @@ impl Default for WidgetCfg {
             segments: 20,
             peak_hold: true,
             show_minmax: false,
+            digits: 6,
+            show_disc: true,
+            show_month: false,
+            month_topic: String::new(),
+            month_json_path: String::new(),
+            month_base: None,
             on_receive: String::new(),
             on_display: String::new(),
             on_tap: String::new(),
@@ -287,6 +332,12 @@ impl WidgetCfg {
                 c.max = 10.0;
                 c.decimals = 2;
             }
+            Kind::Energy => {
+                c.title = "Electricity".into();
+                c.unit = "kWh".into();
+                c.decimals = 1;
+                c.show_month = true;
+            }
             Kind::Thermometer => {
                 c.title = "Temperature".into();
                 c.min = -10.0;
@@ -299,6 +350,12 @@ impl WidgetCfg {
             _ => {}
         }
         c
+    }
+
+    /// A second topic the widget listens to (the energy meter's monthly total).
+    pub fn extra_topic(&self) -> Option<&str> {
+        let t = self.month_topic.trim();
+        (self.kind == Kind::Energy && self.show_month && !t.is_empty()).then_some(t)
     }
 
     pub fn has_scripts(&self) -> bool {
@@ -494,6 +551,20 @@ pub struct WState {
     vmax: Option<f64>,
     peak: f64,
     peak_ts: f64,
+    /// Energy meter: rolling drums (from, to, start time).
+    odo: Option<(f64, f64, f64)>,
+    /// Energy meter: last reading and the last two increases, for the power estimate.
+    energy_last: Option<(f64, f64)>,
+    energy_inc: Option<(f64, f64)>,
+    energy_inc_gap: f64,
+    /// units per hour
+    power: Option<f64>,
+    disc_angle: f32,
+    disc_t: f64,
+    pub month_base: Option<MonthBase>,
+    /// The month base changed and should be saved.
+    pub month_changed: bool,
+    month_value: Option<f64>,
     /// Set by an "on display" script.
     pub disp_text: Option<String>,
     pub disp_color: Option<Color32>,
@@ -546,6 +617,11 @@ impl WState {
                     }
                 }
             }
+            Kind::Energy => {
+                if let Some(v) = parse_number(&val) {
+                    self.energy_reading(cfg, v, ts);
+                }
+            }
             Kind::Slider => {
                 if !self.slider_active {
                     if let Some(n) = parse_number(&val) {
@@ -566,6 +642,102 @@ impl WState {
         self.value = Some(val);
         self.last_ts = ts;
     }
+}
+
+impl WState {
+    fn energy_reading(&mut self, cfg: &WidgetCfg, v: f64, ts: f64) {
+        // Rolling drums: start from what is shown now.
+        let shown = self.odo.map(|o| odo_value(o, ts)).unwrap_or(v);
+        self.odo = Some((shown, v, ts));
+        // Power from the rate of increase.
+        match self.energy_last {
+            Some((_, lv)) if v < lv => {
+                // Meter reset or replaced.
+                self.energy_inc = None;
+                self.power = None;
+            }
+            _ => {}
+        }
+        if self.energy_last.is_none_or(|(_, lv)| v > lv) {
+            if let Some((its, iv)) = self.energy_inc {
+                let dt = ts - its;
+                if dt >= 0.5 && v > iv {
+                    self.power = Some((v - iv) / dt * 3600.0);
+                    self.energy_inc_gap = dt;
+                }
+            }
+            self.energy_inc = Some((ts, v));
+        }
+        let prev = self.energy_last.map(|(_, lv)| lv);
+        self.energy_last = Some((ts, v));
+        // Monthly total, counted from the reading at the start of the month.
+        if cfg.show_month && cfg.month_topic.trim().is_empty() {
+            if self.month_base.is_none() {
+                self.month_base = cfg.month_base.clone();
+            }
+            let key = month_key(ts);
+            let base = match self.month_base.take() {
+                Some(b) if b.month == key => b,
+                Some(old) => {
+                    // A new month: it starts where the last one ended.
+                    let start = prev.unwrap_or(old.last).min(v);
+                    self.month_changed = true;
+                    MonthBase { month: key, value: start, exact: true, since: ts, last: v }
+                }
+                None => {
+                    self.month_changed = true;
+                    MonthBase { month: key, value: v, exact: false, since: ts, last: v }
+                }
+            };
+            self.month_base = Some(MonthBase { last: v, ..base });
+        }
+    }
+
+    /// A message on the energy meter's monthly-total topic.
+    pub fn on_month_message(&mut self, cfg: &WidgetCfg, payload: &[u8]) {
+        let raw = String::from_utf8_lossy(payload);
+        let val = if cfg.month_json_path.trim().is_empty() {
+            Some(raw.trim().to_string())
+        } else {
+            json_extract(&raw, &cfg.month_json_path)
+        };
+        if let Some(v) = val.as_deref().and_then(parse_number) {
+            self.month_value = Some(v);
+        }
+    }
+
+    /// This month's consumption, if known.
+    fn month_total(&self, cfg: &WidgetCfg) -> Option<f64> {
+        if !cfg.month_topic.trim().is_empty() {
+            return self.month_value;
+        }
+        let b = self.month_base.as_ref()?;
+        let (ts, v) = self.energy_last?;
+        (month_key(ts) == b.month).then(|| (v - b.value).max(0.0))
+    }
+
+    /// Estimated power (units per hour), falling off when no increase comes.
+    fn power_now(&self, now: f64) -> Option<f64> {
+        let p = self.power?;
+        let (its, _) = self.energy_inc?;
+        let quiet = now - its;
+        let gap = self.energy_inc_gap.max(1.0);
+        if quiet > gap * 1.5 {
+            // No increase for a while: the power is at most one step per quiet time.
+            let step = p * gap / 3600.0;
+            Some((step / quiet * 3600.0).min(p))
+        } else {
+            Some(p)
+        }
+    }
+}
+
+/// Value shown by rolling drums at time `t`.
+fn odo_value((from, to, t0): (f64, f64, f64), t: f64) -> f64 {
+    const DUR: f64 = 0.9;
+    let k = ((t - t0) / DUR).clamp(0.0, 1.0);
+    let e = 1.0 - (1.0 - k).powi(3);
+    from + (to - from) * e
 }
 
 pub struct Publish {
@@ -1204,6 +1376,27 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
             draw_digital(&ui.painter_at(r), r, cfg, st, val, accent);
         }
 
+        Kind::Energy => {
+            let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            let shown = st.odo.map(|o| odo_value(o, now));
+            if st.odo.is_some_and(|(_, _, t0)| now - t0 < 1.0) {
+                ui.ctx().request_repaint();
+            }
+            let power = st.power_now(now);
+            let rev_s = if cfg.show_disc { power.map(|p| disc_speed(&cfg.unit, p)).unwrap_or(0.0) } else { 0.0 };
+            let dt = (now - st.disc_t).clamp(0.0, 0.25);
+            st.disc_t = now;
+            if rev_s > 0.0 {
+                st.disc_angle = (st.disc_angle + (rev_s * dt * std::f64::consts::TAU) as f32) % std::f32::consts::TAU;
+                ui.ctx().request_repaint_after(Duration::from_millis(40));
+            }
+            let month = if cfg.show_month { Some(st.month_total(cfg)) } else { None };
+            let partial = cfg.month_topic.trim().is_empty()
+                && st.month_base.as_ref().is_some_and(|b| !b.exact && month.flatten().is_some());
+            let since = st.month_base.as_ref().map(|b| b.since).unwrap_or(0.0);
+            draw_energy(&ui.painter_at(r), r, cfg, shown, power, st.disc_angle, month, partial.then_some(since));
+        }
+
         Kind::BarMeter => {
             let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
             let val = st.value.as_deref().and_then(parse_number);
@@ -1716,6 +1909,239 @@ fn draw_seven_seg(p: &Painter, origin: Pos2, h: f32, mask: u8, lit: Color32, gho
 }
 
 /// Multimeter-style LCD readout.
+/// Disc revolutions per second for a power in `unit`/h.
+fn disc_speed(unit: &str, per_hour: f64) -> f64 {
+    let u = unit.trim();
+    let kw = if u.starts_with("MW") {
+        per_hour * 1000.0
+    } else if u.starts_with("kW") {
+        per_hour
+    } else if u.starts_with('W') {
+        per_hour / 1000.0
+    } else {
+        per_hour
+    };
+    if kw <= 0.0 {
+        0.0
+    } else {
+        (kw * 0.6).clamp(0.05, 4.0)
+    }
+}
+
+/// "kWh" -> "kW", "Wh" -> "W", anything else -> "<unit>/h".
+fn power_unit(unit: &str) -> String {
+    let u = unit.trim();
+    match u.strip_suffix('h') {
+        Some(w) if w.ends_with('W') => w.to_string(),
+        _ if u.is_empty() => "/h".into(),
+        _ => format!("{u}/h"),
+    }
+}
+
+/// Vertical gradient over a rectangle.
+fn vgrad(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(r.left_top(), top);
+    m.colored_vertex(r.right_top(), top);
+    m.colored_vertex(r.left_bottom(), bottom);
+    m.colored_vertex(r.right_bottom(), bottom);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 2, 3);
+    p.add(Shape::mesh(m));
+}
+
+/// Horizontal gradient: left -> middle -> right.
+fn hgrad3(p: &Painter, r: Rect, edge: Color32, mid: Color32) {
+    let mut m = egui::Mesh::default();
+    let c = r.center().x;
+    for (x, col) in [(r.left(), edge), (c, mid), (r.right(), edge)] {
+        m.colored_vertex(pos2(x, r.top()), col);
+        m.colored_vertex(pos2(x, r.bottom()), col);
+    }
+    for i in 0..2u32 {
+        let b = i * 2;
+        m.add_triangle(b, b + 1, b + 2);
+        m.add_triangle(b + 1, b + 2, b + 3);
+    }
+    p.add(Shape::mesh(m));
+}
+
+/// Drum positions (0..10, fractional while rolling), lowest drum last.
+fn odo_positions(value: f64, digits: u32, decimals: u32) -> Vec<f64> {
+    let n = (digits + decimals) as i32;
+    let modulus = 10f64.powi(n);
+    let u = (value.max(0.0) * 10f64.powi(decimals as i32)).rem_euclid(modulus);
+    let mut out = Vec::with_capacity(n as usize);
+    for i in (0..n).rev() {
+        let place = 10f64.powi(i);
+        let digit = ((u / place).floor() % 10.0).floor();
+        let pos = if i == 0 {
+            u % 10.0
+        } else {
+            // Turns only while everything below shows 9 and the lowest drum rolls over.
+            let below = u % place;
+            let threshold = place - 1.0;
+            if below > threshold { digit + (below - threshold) } else { digit }
+        };
+        out.push(pos % 10.0);
+    }
+    out
+}
+
+/// A row of number drums in a black window. Returns the window rectangle.
+fn draw_drums(p: &Painter, origin: Pos2, h: f32, positions: &[f64], decimals: usize, dim: bool) -> Rect {
+    let dw = h * 0.66;
+    let gap = h * 0.08;
+    let n = positions.len();
+    let frame = h * 0.1;
+    let w = n as f32 * dw + (n.saturating_sub(1)) as f32 * gap;
+    let win = Rect::from_min_size(origin, vec2(w + 2.0 * frame, h + 2.0 * frame));
+    p.rect_filled(win, CornerRadius::same(3), Color32::from_rgb(0x14, 0x12, 0x10));
+    p.rect_stroke(win, CornerRadius::same(3), Stroke::new(1.0_f32, Color32::from_rgb(0x6a, 0x62, 0x55)), StrokeKind::Outside);
+    let font = FontId::monospace(h * 0.68);
+    for (i, &pos) in positions.iter().enumerate() {
+        let red = i >= n - decimals;
+        let x = win.left() + frame + i as f32 * (dw + gap);
+        let drum = Rect::from_min_size(pos2(x, win.top() + frame), vec2(dw, h));
+        let face = if red { Color32::from_rgb(0xb0, 0x16, 0x1c) } else { Color32::from_rgb(0x22, 0x22, 0x24) };
+        let ink = if dim { Color32::from_gray(120) } else { Color32::from_rgb(0xf4, 0xf1, 0xe8) };
+        let dp = p.with_clip_rect(drum);
+        dp.rect_filled(drum, CornerRadius::same(1), face);
+        let pitch = h * 0.92;
+        let base = pos.floor();
+        let frac = (pos - base) as f32;
+        for k in -1..=2i32 {
+            let d = (base as i32 + k).rem_euclid(10);
+            let y = drum.center().y + (k as f32 - frac) * pitch;
+            dp.text(pos2(drum.center().x, y), Align2::CENTER_CENTER, d.to_string(), font.clone(), ink);
+        }
+        // Cylinder shading.
+        let band = h * 0.38;
+        vgrad(&dp, Rect::from_min_size(drum.left_top(), vec2(dw, band)), Color32::from_black_alpha(235), Color32::TRANSPARENT);
+        vgrad(&dp, Rect::from_min_max(pos2(drum.left(), drum.bottom() - band), drum.right_bottom()), Color32::TRANSPARENT, Color32::from_black_alpha(235));
+        vgrad(&dp, Rect::from_min_size(drum.left_top() + vec2(0.0, h * 0.30), vec2(dw, h * 0.12)), Color32::TRANSPARENT, Color32::from_white_alpha(14));
+    }
+    // Glass.
+    let glass = win.shrink(1.0);
+    vgrad(p, Rect::from_min_size(glass.left_top(), vec2(glass.width(), glass.height() * 0.45)), Color32::from_white_alpha(38), Color32::from_white_alpha(4));
+    win
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_energy(
+    p: &Painter,
+    rect: Rect,
+    cfg: &WidgetCfg,
+    value: Option<f64>,
+    power: Option<f64>,
+    disc_angle: f32,
+    month: Option<Option<f64>>,
+    partial_since: Option<f64>,
+) {
+    let digits = cfg.digits.clamp(1, 12);
+    let decimals = cfg.decimals.clamp(0, 4) as u32;
+    let n = (digits + decimals) as f32;
+    let unit = cfg.unit.trim();
+    let ink = Color32::from_rgb(0x2b, 0x27, 0x22);
+    let soft = Color32::from_rgb(0x7a, 0x70, 0x60);
+
+    // Housing and faceplate.
+    let body = rect.shrink(1.0);
+    p.rect_filled(body, CornerRadius::same(10), Color32::from_rgb(0x1d, 0x1c, 0x1b));
+    vgrad(p, body.shrink(2.0), Color32::from_white_alpha(18), Color32::TRANSPARENT);
+    let plate = body.shrink(6.0);
+    let pr = CornerRadius::same(6);
+    p.rect_filled(plate, pr, Color32::from_rgb(0xec, 0xe5, 0xd3));
+    vgrad(p, plate, Color32::from_white_alpha(40), Color32::from_black_alpha(22));
+    p.rect_stroke(plate, pr, Stroke::new(1.0_f32, Color32::from_rgb(0x9b, 0x91, 0x7f)), StrokeKind::Inside);
+    for c in [plate.left_top() + vec2(6.0, 6.0), plate.right_top() + vec2(-6.0, 6.0), plate.left_bottom() + vec2(6.0, -6.0), plate.right_bottom() + vec2(-6.0, -6.0)] {
+        if plate.width() > 120.0 && plate.height() > 70.0 {
+            p.circle_filled(c, 2.6, Color32::from_rgb(0xa8, 0x9f, 0x8c));
+            p.line_segment([c - vec2(1.8, 1.8), c + vec2(1.8, 1.8)], Stroke::new(0.8_f32, Color32::from_rgb(0x6d, 0x65, 0x57)));
+        }
+    }
+
+    let inner = plate.shrink(10.0);
+    let has_month = month.is_some();
+    let disc = cfg.show_disc;
+    // Heights in units of the drum height: a drum window is 1.2 (frame
+    // included), the disc slot 0.42, the month label 0.4 and its drums 0.62.
+    let units_h = 1.2 + if disc { 0.2 + 0.42 } else { 0.0 } + if has_month { 0.2 + 0.4 + 0.62 * 1.2 } else { 0.0 };
+    let unit_w = |h: f32| if unit.is_empty() { 0.0 } else { h * (0.25 + 0.36 * unit.chars().count() as f32) };
+    let row_w = |h: f32| n * h * 0.66 + (n - 1.0) * h * 0.08 + h * 0.2 + unit_w(h);
+    let mut h = (inner.height() / units_h).min(inner.width() / row_w(1.0)).max(6.0);
+    h = h.min(90.0);
+    let total_h = h * units_h;
+    let mut y = inner.top() + (inner.height() - total_h).max(0.0) / 2.0;
+
+    // Main counter.
+    let positions = odo_positions(value.unwrap_or(0.0), digits, decimals);
+    let x0 = inner.center().x - row_w(h) / 2.0;
+    let win = draw_drums(p, pos2(x0, y), h, &positions, decimals as usize, value.is_none());
+    if !unit.is_empty() {
+        p.text(pos2(win.right() + h * 0.18, win.center().y), Align2::LEFT_CENTER, unit, FontId::proportional(h * 0.5), ink);
+    }
+    y = win.bottom() + h * 0.2;
+
+    // Rotating disc seen through a slot, with the power next to it.
+    if disc {
+        let sh = h * 0.42;
+        let sw = (win.width() * 0.55).max(sh * 3.0);
+        let slot = Rect::from_min_size(pos2(win.left(), y), vec2(sw, sh));
+        p.rect_filled(slot, CornerRadius::same(3), Color32::from_rgb(0x12, 0x11, 0x10));
+        let edge = slot.shrink2(vec2(3.0, sh * 0.28));
+        hgrad3(p, edge, Color32::from_rgb(0x55, 0x57, 0x5a), Color32::from_rgb(0xd6, 0xd8, 0xdb));
+        let half = edge.width() / 2.0;
+        let dp = p.with_clip_rect(edge);
+        for i in 0..36 {
+            let a = disc_angle + i as f32 * std::f32::consts::TAU / 36.0;
+            let depth = a.cos();
+            if depth <= 0.0 {
+                continue;
+            }
+            let x = edge.center().x + a.sin() * half;
+            if i == 0 {
+                let w = (sh * 0.5 * depth).max(1.5);
+                dp.rect_filled(Rect::from_center_size(pos2(x, edge.center().y), vec2(w, edge.height())), 0.0, Color32::from_rgb(0xc8, 0x14, 0x1e));
+            } else if i % 3 == 0 {
+                dp.line_segment(
+                    [pos2(x, edge.top()), pos2(x, edge.top() + edge.height() * 0.35)],
+                    Stroke::new(1.0_f32, Color32::from_black_alpha((90.0 * depth) as u8)),
+                );
+            }
+        }
+        vgrad(p, edge, Color32::from_black_alpha(60), Color32::from_black_alpha(10));
+        p.rect_stroke(slot, CornerRadius::same(3), Stroke::new(1.0_f32, Color32::from_rgb(0x6a, 0x62, 0x55)), StrokeKind::Outside);
+        let ptxt = match power {
+            Some(pw) => {
+                let pu = power_unit(unit);
+                format!("\u{2248} {} {pu}", fmt_num(pw, if pw >= 100.0 { 0 } else if pw >= 10.0 { 1 } else { 2 }))
+            }
+            None => "\u{2013}".into(),
+        };
+        p.text(pos2(slot.right() + h * 0.25, slot.center().y), Align2::LEFT_CENTER, ptxt, FontId::proportional((h * 0.32).max(9.0)), ink);
+        y = slot.bottom() + h * 0.2;
+    }
+
+    // This month.
+    if let Some(m) = month {
+        let mh = h * 0.62;
+        let label_font = FontId::proportional((h * 0.26).max(9.0));
+        let name = chrono::Local::now().format("%B").to_string();
+        let label = match partial_since {
+            Some(ts) => format!("{name} (since {})", crate::util::fmt_datetime(ts).split(' ').next().unwrap_or("")),
+            None => name,
+        };
+        p.text(pos2(win.left(), y), Align2::LEFT_TOP, label, label_font, soft);
+        y += h * 0.4;
+        let positions = odo_positions(m.unwrap_or(0.0), digits.saturating_sub(1).max(2), decimals);
+        let mwin = draw_drums(p, pos2(win.left(), y), mh, &positions, decimals as usize, m.is_none());
+        if !unit.is_empty() {
+            p.text(pos2(mwin.right() + mh * 0.18, mwin.center().y), Align2::LEFT_CENTER, unit, FontId::proportional(mh * 0.5), ink);
+        }
+    }
+}
+
 fn draw_digital(p: &Painter, rect: Rect, cfg: &WidgetCfg, st: &WState, val: Option<f64>, accent: Color32) {
     let zones = parse_zones(&cfg.zones);
     let panel = rect.shrink(1.0);
@@ -2246,6 +2672,49 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
             range_rows(ui, c, false);
             display_rows(ui, c);
         }
+        Kind::Energy => {
+            text_row(ui, "Unit", &mut c.unit, "kWh, Wh, m\u{b3} \u{2026}");
+            ui.label("Drums");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut c.digits).range(1..=12).prefix("whole "));
+                let mut d = c.decimals.clamp(0, 4);
+                if ui.add(egui::DragValue::new(&mut d).range(0..=4).prefix("decimal (red) ")).changed() {
+                    c.decimals = d;
+                }
+            });
+            ui.end_row();
+            ui.label("Disc");
+            ui.checkbox(&mut c.show_disc, "Spinning disc and power (estimated from how fast the total rises)");
+            ui.end_row();
+            ui.label("This month");
+            ui.checkbox(&mut c.show_month, "Show this month's total");
+            ui.end_row();
+            if c.show_month {
+                text_row(ui, "Month topic", &mut c.month_topic, "optional; empty = worked out from the total");
+                if !c.month_topic.trim().is_empty() {
+                    text_row(ui, "Month JSON path", &mut c.month_json_path, "optional, e.g. energy.month");
+                } else {
+                    ui.label("");
+                    let note = match &c.month_base {
+                        Some(b) if b.exact => format!("Counting {} from {}.", b.month, fmt_num(b.value, c.decimals.max(1))),
+                        Some(b) => format!(
+                            "Counting {} from the first reading seen on {} ({}). The next months will be complete.",
+                            b.month,
+                            fmt_datetime(b.since),
+                            fmt_num(b.value, c.decimals.max(1))
+                        ),
+                        None => "The program remembers the total at the start of each month.".into(),
+                    };
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(note).size(11.0).weak());
+                        if c.month_base.is_some() && ui.small_button("Restart this month's count now").clicked() {
+                            c.month_base = None;
+                        }
+                    });
+                    ui.end_row();
+                }
+            }
+        }
         Kind::Meter | Kind::Digital | Kind::BarMeter => {
             if c.kind != Kind::Digital {
                 range_rows(ui, c, false);
@@ -2365,6 +2834,51 @@ fn display_rows(ui: &mut egui::Ui, c: &mut WidgetCfg) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn energy_drums() {
+        let p = odo_positions(1234.5, 6, 1);
+        assert_eq!(p.len(), 7);
+        let digits: Vec<i32> = p.iter().map(|v| v.floor() as i32).collect();
+        assert_eq!(digits, [0, 0, 1, 2, 3, 4, 5]);
+        // 19.95: the lowest drum is half way from 9 to 0, and the carry
+        // turns the units and tens drums by the same half step.
+        let p = odo_positions(19.95, 3, 1);
+        assert!((p[3] - 9.5).abs() < 1e-6);
+        assert!((p[2] - 9.5).abs() < 1e-6);
+        assert!((p[1] - 1.5).abs() < 1e-6);
+        assert!((p[0] - 0.0).abs() < 1e-6);
+        assert_eq!(power_unit("kWh"), "kW");
+        assert_eq!(power_unit("Wh"), "W");
+        assert_eq!(power_unit("m\u{b3}"), "m\u{b3}/h");
+    }
+
+    #[test]
+    fn energy_month_and_power() {
+        use chrono::TimeZone;
+        let mut c = WidgetCfg::new(Kind::Energy, 1);
+        c.show_month = true;
+        let t = |y, m, d| chrono::Local.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap().timestamp() as f64;
+        let mut st = WState::default();
+        st.energy_reading(&c, 100.0, t(2026, 11, 20));
+        // First month: counted from the first reading seen.
+        assert_eq!(st.month_total(&c), Some(0.0));
+        assert!(!st.month_base.as_ref().unwrap().exact);
+        st.energy_reading(&c, 101.0, t(2026, 11, 20) + 3600.0);
+        assert_eq!(st.power, Some(1.0)); // 1 kWh in one hour = 1 kW
+        st.energy_reading(&c, 150.0, t(2026, 11, 30));
+        assert_eq!(st.month_total(&c), Some(50.0));
+        // Next month starts where the last one ended.
+        st.energy_reading(&c, 160.0, t(2026, 12, 2));
+        let b = st.month_base.clone().unwrap();
+        assert!(b.exact && b.value == 150.0 && b.month.ends_with("-12"));
+        assert_eq!(st.month_total(&c), Some(10.0));
+        // After a restart the saved base is used.
+        c.month_base = Some(b);
+        let mut st2 = WState::default();
+        st2.energy_reading(&c, 170.0, t(2026, 12, 3));
+        assert_eq!(st2.month_total(&c), Some(20.0));
+    }
 
     #[test]
     fn switch_payloads() {

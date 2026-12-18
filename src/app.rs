@@ -236,6 +236,10 @@ impl App {
                     let q = want.entry(t.to_string()).or_insert(w.qos);
                     *q = (*q).max(w.qos);
                 }
+                if let Some(t) = w.extra_topic().filter(|t| valid_filter(t)) {
+                    let q = want.entry(t.to_string()).or_insert(w.qos);
+                    *q = (*q).max(w.qos);
+                }
             }
             if d.follow && valid_filter(&d.source_topic) {
                 want.entry(d.source_topic.clone()).or_insert(1);
@@ -288,13 +292,27 @@ impl App {
         if let Some(e) = &self.engine {
             e.note_message(&topic, &payload);
         }
+        let mut month_updates = Vec::new();
         for d in &self.cfg.dashboards {
             for w in &d.widgets {
                 let f = w.sub_topic.trim();
                 if !f.is_empty() && w.kind.subscribes() && topic_matches(f, &topic) {
                     let st = self.states.entry(w.id).or_default();
                     deliver(self.engine.as_ref(), w, st, &topic, &payload, ts);
+                    if w.kind == Kind::Energy && st.month_base.is_some() {
+                        month_updates.push((w.id, st.month_base.clone(), std::mem::take(&mut st.month_changed)));
+                    }
                 }
+                if w.extra_topic().is_some_and(|f| topic_matches(f, &topic)) {
+                    self.states.entry(w.id).or_default().on_month_message(w, &payload);
+                }
+            }
+        }
+        // Energy meters: keep the month's starting point in the settings.
+        for (id, base, changed) in month_updates {
+            if let Some(w) = self.cfg.dashboards.iter_mut().flat_map(|d| d.widgets.iter_mut()).find(|w| w.id == id) {
+                w.month_base = base;
+                self.dirty |= changed;
             }
         }
         self.flush_script_actions();
@@ -345,6 +363,13 @@ impl App {
         msgs.sort_by(|a, b| a.1.ts.total_cmp(&b.1.ts));
         for (topic, m) in msgs {
             deliver(self.engine.as_ref(), w, st, topic, &m.payload, m.ts);
+        }
+        if let Some(f) = w.extra_topic() {
+            for node in &self.tree.nodes {
+                if let Some(m) = node.history.back().filter(|_| topic_matches(f, &node.path)) {
+                    st.on_month_message(w, &m.payload);
+                }
+            }
         }
         // Replaying old messages must not make scripts publish again.
         if let Some(e) = &self.engine {

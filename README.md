@@ -27,6 +27,7 @@ It is a single binary with no Python, no GTK, and no web runtime.
 | Analog meter (V/A) | a number | – (moving-coil panel meter: cream dial, unit on the face, smoothly moving needle, colored zone bands) |
 | Digital readout (LCD) | a number | – (7-segment multimeter display; optional min/max since start) |
 | LED bar meter | a number | – (green/yellow/red segments, horizontal or vertical, 3-second peak hold) |
+| Energy meter (kWh counter) | an ever-increasing total, e.g. kWh | – (classic rolling digit drums with red decimal drums; an optional spinning disc and power readout estimated from how fast the total rises; an optional monthly total) |
 | Progress bar | a number | – |
 | LED indicator | on/off payloads | – |
 | Text input | – | the typed text (through a template) |
@@ -72,6 +73,17 @@ On an empty dashboard, **Add example widgets** creates a demo on `demo/…` topi
 ../pub demo/temperature 21.5      # gauge, text, chart
 ../pub demo/light ON              # LED (the switch also sends here)
 ```
+
+### Energy meter
+
+The energy meter shows a total such as a smart meter's kWh reading, on rolling number drums like an old electricity meter.
+Its digit count, red decimal drums and unit are configurable.
+
+* **Disc:** a spinning disc whose speed follows the current power. The power is estimated from how fast the total rises, and is also shown as text (kWh gives kW, Wh gives W).
+* **This month:** a second, smaller counter.
+  * With a **month topic**, and optionally a JSON path, it shows that value.
+  * Without one, it counts from the total at the start of the month, which is saved in the settings.
+  * In the first month the program watches a meter, it counts from the first reading it saw; the label says "since …". From the next month on the figure is complete, including after restarts.
 
 ## Scripts (JavaScript)
 
