@@ -39,10 +39,11 @@ pub enum Kind {
     Chart,
     Log,
     Energy,
+    Light,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 18] = [
+    pub const ALL: [Kind; 19] = [
         Kind::Button,
         Kind::Switch,
         Kind::Slider,
@@ -53,6 +54,7 @@ impl Kind {
         Kind::Digital,
         Kind::BarMeter,
         Kind::Energy,
+        Kind::Light,
         Kind::Progress,
         Kind::Led,
         Kind::TextInput,
@@ -83,6 +85,7 @@ impl Kind {
             Kind::Chart => "Line chart",
             Kind::Log => "Message log",
             Kind::Energy => "Energy meter (kWh counter)",
+            Kind::Light => "Light meter (lux, logarithmic)",
         }
     }
 
@@ -101,7 +104,7 @@ impl Kind {
         match self {
             Kind::Chart | Kind::Log | Kind::Energy => (2, 2),
             Kind::Gauge | Kind::Thermometer | Kind::Meter => (1, 2),
-            Kind::Radio | Kind::TextInput => (2, 1),
+            Kind::Radio | Kind::TextInput | Kind::Light => (2, 1),
             _ => (1, 1),
         }
     }
@@ -217,6 +220,16 @@ pub struct WidgetCfg {
     pub peak_hold: bool,
     /// Digital readout: show min / max since the program started.
     pub show_minmax: bool,
+    /// Gauge: marker and wedge pointing at the value.
+    pub pointer: bool,
+    /// Thermometer (and future widgets): vintage look instead of the flat one.
+    pub classic: bool,
+    /// Classic thermometer: °F scale on the right (values are in °C).
+    pub fahrenheit_scale: bool,
+    /// Bar meter: logarithmic scale (min must be above 0).
+    pub log_scale: bool,
+    /// Light meter: named levels, `lux=description` per line.
+    pub levels: String,
     /// Energy meter: whole-number drums (decimals are the red drums).
     pub digits: u32,
     /// Energy meter: spinning disc showing the current power.
@@ -290,6 +303,11 @@ impl Default for WidgetCfg {
             segments: 20,
             peak_hold: true,
             show_minmax: false,
+            pointer: true,
+            classic: false,
+            fahrenheit_scale: false,
+            log_scale: false,
+            levels: String::new(),
             digits: 6,
             show_disc: true,
             power_json_path: String::new(),
@@ -341,6 +359,14 @@ impl WidgetCfg {
                 c.min = 0.0;
                 c.max = 10.0;
                 c.decimals = 2;
+            }
+            Kind::Light => {
+                c.title = "Light".into();
+                c.unit = "lx".into();
+                c.min = 0.1;
+                c.max = 100_000.0;
+                c.decimals = -1;
+                c.levels = DEFAULT_LIGHT_LEVELS.into();
             }
             Kind::Energy => {
                 c.title = "Electricity".into();
@@ -1468,7 +1494,9 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
             let val = st.value.as_deref().and_then(parse_number);
             let (lo, hi) = cfg.range();
             // Slightly past the ends = pegged needle, like a real meter.
-            let target = val.map(|v| ((v - lo) / (hi - lo)).clamp(-0.03, 1.03) as f32).unwrap_or(0.0);
+            // No reading yet: rest at zero (the middle of a centre-zero scale).
+            let rest = if lo < 0.0 && hi > 0.0 { (-lo / (hi - lo)) as f32 } else { 0.0 };
+            let target = val.map(|v| ((v - lo) / (hi - lo)).clamp(-0.03, 1.03) as f32).unwrap_or(rest);
             let swing = [0.4, 0.25, 0.0][animation_level() as usize];
             let needle = ui.ctx().animate_value_with_time(Id::new(("needle", cfg.id)), target, swing);
             draw_meter(&ui.painter_at(r), ui.visuals(), r, cfg, val, needle);
@@ -1521,10 +1549,20 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
             }
         }
 
+        Kind::Light => {
+            let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            let val = st.value.as_deref().and_then(parse_number);
+            draw_light(&ui.painter_at(r), ui.visuals(), r, cfg, val);
+        }
+
         Kind::Thermometer => {
             let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
             let val = st.value.as_deref().and_then(parse_number);
-            draw_thermometer(&ui.painter_at(r), ui.visuals(), r, cfg, val, accent);
+            if cfg.classic {
+                draw_thermometer_classic(&ui.painter_at(r), r, cfg, val);
+            } else {
+                draw_thermometer(&ui.painter_at(r), ui.visuals(), r, cfg, val, accent);
+            }
         }
 
         Kind::Progress => {
@@ -1730,9 +1768,21 @@ fn value_color(cfg: &WidgetCfg, frac: f32, accent: Color32) -> Color32 {
 
 /// Text for a scale value, with as many decimals as the step needs.
 fn tick_label(v: f64, step: f64) -> String {
-    let decimals = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else { 2 };
+    // Fewest decimals that show every step exactly: 2.5 -> 1, 0.25 -> 2.
+    let decimals = (0..4)
+        .find(|&d| {
+            let x = step.abs() * 10f64.powi(d);
+            (x - x.round()).abs() < 1e-6 * x.max(1.0)
+        })
+        .unwrap_or(3);
     let v = if v.abs() < step * 1e-6 { 0.0 } else { v }; // no "-0"
-    fmt_num(v, decimals)
+    let s = fmt_num(v, decimals);
+    // 2.5 steps: "-5", "-2.5", "0" rather than "-5.0", "0.0".
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
 }
 
 fn draw_gauge(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val: Option<f64>, accent: Color32) {
@@ -1780,6 +1830,7 @@ fn draw_gauge(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val
     }
 
     let weak = vis.weak_text_color();
+    let pointer_color = frac.map(|f| if cfg.gradient { heat_color(f) } else { accent });
     if ticks > 0 {
         // Marks just inside the arc, numbers inside the marks.
         let r_out = radius - thick / 2.0 - 1.0;
@@ -1808,6 +1859,25 @@ fn draw_gauge(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val
         let end = |a: f32| at(a, radius) + vec2(0.0, thick / 2.0 + 2.0);
         p.text(end(a0), Align2::CENTER_TOP, fmt_num(lo, -1), small.clone(), weak);
         p.text(end(a0 + sweep), Align2::CENTER_TOP, fmt_num(hi, -1), small, weak);
+    }
+
+    // Pointer: a wedge from inside the scale to the arc, and a marker on it.
+    if let (true, Some(f), Some(col)) = (cfg.pointer, frac, pointer_color) {
+        let a = a0 + sweep * f;
+        let dir = vec2(a.cos(), a.sin());
+        let side = vec2(-dir.y, dir.x);
+        let tip = center + dir * (radius - thick / 2.0 - 1.0);
+        let base = center + dir * (radius * 0.6);
+        let half_w = (radius * 0.055).max(2.5);
+        p.add(Shape::convex_polygon(
+            vec![tip, base + side * half_w, base - side * half_w],
+            col,
+            Stroke::new(1.0_f32, vis.extreme_bg_color),
+        ));
+        let m = at(a, radius);
+        p.circle_filled(m, thick * 0.62, vis.extreme_bg_color);
+        p.circle_filled(m, thick * 0.44, col);
+        p.circle_stroke(m, thick * 0.62, Stroke::new(1.5_f32, Color32::WHITE.gamma_multiply(0.85)));
     }
 
     let text = val.map(|v| cfg.present(&fmt_num(v, cfg.decimals))).unwrap_or_else(|| "\u{2014}".into());
@@ -1901,7 +1971,14 @@ fn draw_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val
     let pivot = pos2(face.center().x, face.bottom() - face.height() * 0.07);
     let major_len = (face.height() * 0.07).max(4.0);
     let r_by_h = pivot.y - face.top() - major_len - font * 1.7;
-    let r_by_w = (face.width() / 2.0 - font * 1.6) / half.sin();
+    // The end labels sit beyond the ticks at ±50°: keep them on the dial.
+    let ticks_n = cfg.ticks.clamp(1, 20);
+    let step_v = (hi - lo) / ticks_n as f64;
+    let label_w = [lo, hi]
+        .iter()
+        .map(|&v| p.layout_no_wrap(tick_label(v, step_v), FontId::proportional(font), ink).size().x)
+        .fold(0.0f32, f32::max);
+    let r_by_w = (face.width() / 2.0 - label_w / 2.0 - 4.0) / half.sin() - major_len - font * 0.75;
     let radius = r_by_h.min(r_by_w).max(15.0);
     let ang = |f: f32| -std::f32::consts::FRAC_PI_2 - half + 2.0 * half * f;
     let at = |f: f32, r: f32| pivot + vec2(ang(f).cos(), ang(f).sin()) * r;
@@ -1935,6 +2012,15 @@ fn draw_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val
         let f = i as f32 / ticks as f32;
         let v = lo + step * i as f64;
         p.text(at(f, radius + major_len + font * 0.75), Align2::CENTER_CENTER, tick_label(v, step), FontId::proportional(font), ink);
+    }
+    // Centre-zero scales: a bold zero mark through the scale line, always labelled.
+    if lo < 0.0 && hi > 0.0 {
+        let f0 = (-lo / (hi - lo)) as f32;
+        p.line_segment([at(f0, radius - band_w - 2.0), at(f0, radius + major_len * 1.25)], Stroke::new(2.6_f32, ink));
+        let on_major = (0..=ticks).any(|i| (lo + step * i as f64).abs() < step * 1e-6);
+        if !on_major {
+            p.text(at(f0, radius + major_len * 1.25 + font * 0.75), Align2::CENTER_CENTER, "0", FontId::proportional(font), ink);
+        }
     }
 
     // Big unit letter on the dial.
@@ -2065,6 +2151,42 @@ fn vgrad(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
     p.add(Shape::mesh(m));
 }
 
+/// Vertical gradient clipped to a rounded rectangle (a fan of triangles
+/// around the centre, so nothing shows outside the corners).
+fn rounded_vgrad(p: &Painter, r: Rect, radius: f32, top: Color32, bottom: Color32) {
+    let radius = radius.min(r.width() / 2.0).min(r.height() / 2.0).max(0.0);
+    // Blend in premultiplied space, keeping alpha (these are translucent tints).
+    let color_at = |y: f32| {
+        let t = ((y - r.top()) / r.height().max(1.0)).clamp(0.0, 1.0);
+        let (a, b) = (top.to_array(), bottom.to_array());
+        let mix = |i: usize| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8;
+        Color32::from_rgba_premultiplied(mix(0), mix(1), mix(2), mix(3))
+    };
+    let mut pts = Vec::with_capacity(40);
+    let corners = [
+        (pos2(r.right() - radius, r.top() + radius), -90.0f32),
+        (pos2(r.right() - radius, r.bottom() - radius), 0.0),
+        (pos2(r.left() + radius, r.bottom() - radius), 90.0),
+        (pos2(r.left() + radius, r.top() + radius), 180.0),
+    ];
+    for (c, start) in corners {
+        for k in 0..=8 {
+            let a = (start + 90.0 * k as f32 / 8.0).to_radians();
+            pts.push(c + vec2(a.cos(), a.sin()) * radius);
+        }
+    }
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(r.center(), color_at(r.center().y));
+    for q in &pts {
+        m.colored_vertex(*q, color_at(q.y));
+    }
+    let n = pts.len() as u32;
+    for i in 0..n {
+        m.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+    }
+    p.add(Shape::mesh(m));
+}
+
 /// Horizontal gradient: left -> middle -> right.
 fn hgrad3(p: &Painter, r: Rect, edge: Color32, mid: Color32) {
     let mut m = egui::Mesh::default();
@@ -2166,11 +2288,11 @@ fn draw_energy(p: &Painter, rect: Rect, cfg: &WidgetCfg, view: EnergyView) {
     // Housing and faceplate.
     let body = rect.shrink(1.0);
     p.rect_filled(body, CornerRadius::same(10), Color32::from_rgb(0x1d, 0x1c, 0x1b));
-    vgrad(p, body.shrink(2.0), Color32::from_white_alpha(18), Color32::TRANSPARENT);
+    rounded_vgrad(p, body.shrink(2.0), 8.0, Color32::from_white_alpha(18), Color32::TRANSPARENT);
     let plate = body.shrink(6.0);
     let pr = CornerRadius::same(6);
     p.rect_filled(plate, pr, Color32::from_rgb(0xec, 0xe5, 0xd3));
-    vgrad(p, plate, Color32::from_white_alpha(40), Color32::from_black_alpha(22));
+    rounded_vgrad(p, plate, 6.0, Color32::from_white_alpha(40), Color32::from_black_alpha(22));
     p.rect_stroke(plate, pr, Stroke::new(1.0_f32, Color32::from_rgb(0x9b, 0x91, 0x7f)), StrokeKind::Inside);
     for c in [plate.left_top() + vec2(6.0, 6.0), plate.right_top() + vec2(-6.0, 6.0), plate.left_bottom() + vec2(6.0, -6.0), plate.right_bottom() + vec2(-6.0, -6.0)] {
         if plate.width() > 120.0 && plate.height() > 70.0 {
@@ -2335,10 +2457,19 @@ fn draw_bar_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg,
     let (lo, hi) = cfg.range();
     let zones = parse_zones(&cfg.zones);
     let n = cfg.segments.clamp(4, 60) as usize;
-    let frac = val.map(|v| ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f32);
+    let log = cfg.log_scale && lo > 0.0;
+    let to_frac = |v: f64| -> f32 {
+        if log {
+            ((v.max(lo * 1e-3).ln() - lo.ln()) / (hi.ln() - lo.ln())) as f32
+        } else {
+            ((v - lo) / (hi - lo)) as f32
+        }
+    };
+    let from_frac = |t: f64| if log { (lo.ln() + (hi.ln() - lo.ln()) * t).exp() } else { lo + (hi - lo) * t };
+    let frac = val.map(|v| to_frac(v).clamp(0.0, 1.0));
     let seg_color = |i: usize| {
         let t = (i as f32 + 0.5) / n as f32;
-        zone_at(&zones, lo + (hi - lo) * t as f64).unwrap_or(if t < 0.7 {
+        zone_at(&zones, from_frac(t as f64)).unwrap_or(if t < 0.7 {
             Color32::from_rgb(0x3c, 0xc0, 0x5a)
         } else if t < 0.9 {
             Color32::from_rgb(0xf2, 0xc0, 0x1e)
@@ -2348,7 +2479,7 @@ fn draw_bar_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg,
     };
     let lit_count = frac.map(|f| (f * n as f32).round() as usize).unwrap_or(0);
     let peak_seg = (cfg.peak_hold && now - st.peak_ts < 3.0 && st.peak_ts > 0.0)
-        .then(|| ((((st.peak - lo) / (hi - lo)) as f32 * n as f32).round() as usize).clamp(1, n) - 1);
+        .then(|| ((to_frac(st.peak).clamp(0.0, 1.0) * n as f32).round() as usize).clamp(1, n) - 1);
 
     let (text, color) = match val {
         Some(v) => (
@@ -2395,6 +2526,276 @@ fn draw_bar_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg,
     }
 }
 
+/// Typical illuminance, used when a light meter has no levels of its own.
+pub const DEFAULT_LIGHT_LEVELS: &str = "0=Dark\n0.3=Moonlight\n3=Twilight\n15=Street lighting\n50=Dim room\n150=Living room\n400=Office lighting\n1000=Bright, overcast day\n10000=Daylight, shade\n30000=Daylight\n80000=Direct sunlight";
+
+/// `lux=description` lines, sorted.
+fn light_levels(text: &str) -> Vec<(f64, String)> {
+    let mut v: Vec<(f64, String)> = text
+        .lines()
+        .filter_map(|l| {
+            let (a, b) = l.split_once('=')?;
+            Some((a.trim().parse().ok()?, b.trim().to_string()))
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v
+}
+
+/// Night blue -> dusk violet -> lamp amber -> daylight white along 0..1.
+fn light_color(t: f32) -> Color32 {
+    const STOPS: [(f32, [u8; 3]); 5] = [
+        (0.0, [0x14, 0x1c, 0x4a]),
+        (0.3, [0x5b, 0x3a, 0x8c]),
+        (0.55, [0xf0, 0x9a, 0x2a]),
+        (0.8, [0xff, 0xd8, 0x4a]),
+        (1.0, [0xff, 0xfb, 0xe8]),
+    ];
+    let t = t.clamp(0.0, 1.0);
+    for w in STOPS.windows(2) {
+        let ((t0, c0), (t1, c1)) = (w[0], w[1]);
+        if t <= t1 {
+            let c = |a: [u8; 3]| Color32::from_rgb(a[0], a[1], a[2]);
+            return lerp_color(c(c0), c(c1), (t - t0) / (t1 - t0));
+        }
+    }
+    Color32::WHITE
+}
+
+/// Light meter: reading, its description, and a logarithmic scale from
+/// night to sunlight with a pointer.
+fn draw_light(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val: Option<f64>) {
+    let (mut lo, hi) = cfg.range();
+    if lo <= 0.0 {
+        lo = (hi / 1e6).max(1e-3);
+    }
+    let (llo, lhi) = (lo.log10(), hi.log10());
+    let frac = |v: f64| ((v.max(lo * 1e-3).log10() - llo) / (lhi - llo)).clamp(0.0, 1.0) as f32;
+    let f = val.map(frac);
+    let levels = light_levels(if cfg.levels.trim().is_empty() { DEFAULT_LIGHT_LEVELS } else { &cfg.levels });
+    let strong = vis.strong_text_color();
+    let weak = vis.weak_text_color();
+
+    // Readout: a sun that brightens with the level, the value and its description.
+    let text_size = (rect.height() * 0.22).clamp(14.0, 30.0);
+    let icon_r = text_size * 0.42;
+    let (num, desc) = match val {
+        Some(v) => (
+            if cfg.decimals < 0 && !cfg.si_prefix {
+                // About three significant digits: 0.35, 4.2, 640, 12300.
+                let a = v.abs();
+                let n = fmt_num(v, if a >= 100.0 { 0 } else if a >= 10.0 { 1 } else { 2 });
+                if cfg.unit.trim().is_empty() { n } else { format!("{n} {}", cfg.unit.trim()) }
+            } else {
+                measure_string(cfg, v)
+            },
+            levels.iter().rev().find(|(l, _)| v >= *l).map(|(_, d)| d.clone()).unwrap_or_default(),
+        ),
+        None => ("\u{2014}".into(), String::new()),
+    };
+    let galley = p.layout_no_wrap(num, FontId::proportional(text_size), strong);
+    let line_w = icon_r * 2.0 + 8.0 + galley.size().x;
+    let x0 = rect.center().x - line_w / 2.0;
+    let cy = rect.top() + text_size * 0.6;
+    let sun = pos2(x0 + icon_r, cy);
+    let t = f.unwrap_or(0.0);
+    let col = light_color(t);
+    let rays = 8;
+    for i in 0..rays {
+        let a = i as f32 * std::f32::consts::TAU / rays as f32;
+        let d = vec2(a.cos(), a.sin());
+        let len = icon_r * (0.25 + 0.55 * t);
+        p.line_segment([sun + d * icon_r * 0.75, sun + d * (icon_r * 0.75 + len)], Stroke::new(1.6_f32, col.gamma_multiply(0.4 + 0.6 * t)));
+    }
+    p.circle_filled(sun, icon_r * 0.6, col);
+    p.circle_stroke(sun, icon_r * 0.6, Stroke::new(1.0_f32, weak));
+    p.galley(pos2(x0 + icon_r * 2.0 + 8.0, cy - galley.size().y / 2.0), galley, strong);
+    let mut y = rect.top() + text_size * 1.25;
+    if !desc.is_empty() {
+        let ds = (text_size * 0.5).max(10.0);
+        p.text(pos2(rect.center().x, y), Align2::CENTER_TOP, desc, FontId::proportional(ds), weak);
+        y += ds + 4.0;
+    }
+
+    // Logarithmic scale.
+    let label_font = FontId::proportional(10.0);
+    let bar_h = ((rect.bottom() - y) - 26.0).clamp(6.0, 18.0);
+    if rect.bottom() - y < bar_h + 14.0 {
+        return;
+    }
+    let bar = Rect::from_min_size(pos2(rect.left() + 8.0, y + 8.0), vec2(rect.width() - 16.0, bar_h));
+    let n = 48;
+    let w = bar.width() / n as f32;
+    for i in 0..n {
+        let tt = (i as f32 + 0.5) / n as f32;
+        let c = light_color(tt);
+        let lit = f.is_some_and(|fv| tt <= fv);
+        let seg = Rect::from_min_size(pos2(bar.left() + i as f32 * w, bar.top()), vec2(w + 0.6, bar_h));
+        p.rect_filled(seg, 0.0, if lit { c } else { c.gamma_multiply(0.18) });
+    }
+    p.rect_stroke(bar, CornerRadius::same(3), Stroke::new(1.0_f32, weak.gamma_multiply(0.6)), StrokeKind::Outside);
+    // Decades: 0.1, 1, 10 ... with labels where they fit.
+    let first = llo.ceil() as i32;
+    let last = lhi.floor() as i32;
+    let decades = (last - first + 1).max(1) as f32;
+    let every = if bar.width() / decades < 34.0 { 2 } else { 1 };
+    for d in first..=last {
+        let v = 10f64.powi(d);
+        let x = bar.left() + bar.width() * frac(v);
+        p.line_segment([pos2(x, bar.bottom()), pos2(x, bar.bottom() + 4.0)], Stroke::new(1.0_f32, weak));
+        if (d - first) % every == 0 {
+            let label = if v >= 1000.0 { format!("{}k", fmt_num(v / 1000.0, -1)) } else { fmt_num(v, -1) };
+            // Keep the end labels inside the widget.
+            let align = if x - bar.left() < 10.0 {
+                Align2::LEFT_TOP
+            } else if bar.right() - x < 10.0 {
+                Align2::RIGHT_TOP
+            } else {
+                Align2::CENTER_TOP
+            };
+            let lx = x.clamp(rect.left() + 1.0, rect.right() - 1.0);
+            p.text(pos2(lx, bar.bottom() + 4.0), align, label, label_font.clone(), weak);
+        }
+    }
+    // Pointer above the bar.
+    if let Some(fv) = f {
+        let x = bar.left() + bar.width() * fv;
+        let tip = pos2(x, bar.top() - 1.0);
+        p.add(Shape::convex_polygon(
+            vec![tip, tip + vec2(-5.0, -7.0), tip + vec2(5.0, -7.0)],
+            strong,
+            Stroke::NONE,
+        ));
+    }
+}
+
+/// A vintage wall thermometer: ivory plate in a brass rim, glass tube with
+/// red spirit, printed scale (°C, optionally °F on the right).
+fn draw_thermometer_classic(p: &Painter, rect: Rect, cfg: &WidgetCfg, val: Option<f64>) {
+    let (lo, hi) = cfg.range();
+    let frac = val.map(|v| ((v - lo) / (hi - lo)).clamp(-0.02, 1.02) as f32);
+    let ink = Color32::from_rgb(0x2a, 0x24, 0x1c);
+    let red = Color32::from_rgb(0xc4, 0x1e, 0x24);
+    let brass = Color32::from_rgb(0xb8, 0x93, 0x4e);
+    let dual = cfg.fahrenheit_scale;
+
+    // Plate: tall, with arched ends; centered.
+    let ph = rect.height() - 4.0;
+    let pw = (ph * if dual { 0.56 } else { 0.42 }).min(rect.width() - 4.0).max(30.0);
+    let plate = Rect::from_center_size(rect.center(), vec2(pw, ph));
+    let cr = (pw * 0.5).min(ph * 0.11);
+    let round = CornerRadius::same(cr.min(120.0) as u8);
+    p.rect_filled(plate.expand(1.0), round, Color32::from_rgb(0x5a, 0x45, 0x22));
+    p.rect_filled(plate, round, brass);
+    rounded_vgrad(p, plate, cr, Color32::from_white_alpha(60), Color32::from_black_alpha(50));
+    let rim = (pw * 0.06).clamp(3.0, 6.0);
+    let face = plate.shrink(rim);
+    let fround = CornerRadius::same((cr - rim).max(2.0).min(120.0) as u8);
+    p.rect_filled(face, fround, Color32::from_rgb(0xf1, 0xe9, 0xd2));
+    rounded_vgrad(p, face, (cr - rim).max(2.0), Color32::from_white_alpha(50), Color32::from_black_alpha(18));
+    p.rect_stroke(face, fround, Stroke::new(1.0_f32, Color32::from_rgb(0x8a, 0x6c, 0x38)), StrokeKind::Inside);
+    let screw_r = (face.width() * 0.06).clamp(2.0, 4.0);
+    let screw_off = (cr * 0.5).max(screw_r + 4.0);
+    for y in [face.top() + screw_off, face.bottom() - screw_off] {
+        let c = pos2(face.center().x, y);
+        p.circle_filled(c, screw_r, brass);
+        p.circle_stroke(c, screw_r, Stroke::new(0.8_f32, Color32::from_rgb(0x6d, 0x55, 0x2c)));
+        p.line_segment([c - vec2(screw_r * 0.7, 0.0), c + vec2(screw_r * 0.7, 0.0)], Stroke::new(0.8_f32, Color32::from_rgb(0x6d, 0x55, 0x2c)));
+    }
+
+    // Reading under the upper screw, unit names under it, then the tube.
+    let font = (face.height() * 0.05).clamp(8.0, 12.0);
+    let top_y = face.top() + screw_off + screw_r + 3.0;
+    let text = val.map(|v| cfg.present(&fmt_num(v, cfg.decimals))).unwrap_or_else(|| "\u{2014}".into());
+    let vsize = (face.width() * 0.17).clamp(10.0, 17.0);
+    p.text(pos2(face.center().x, top_y), Align2::CENTER_TOP, text, FontId::proportional(vsize), ink);
+    let unit_y = top_y + vsize + font * 0.8;
+    let tube_top = unit_y + font * 0.8;
+
+    // Tube and bulb.
+    let tube_w = (face.height() * 0.035).clamp(4.0, 9.0);
+    let bulb_r = tube_w * 1.35;
+    let cx = face.center().x;
+    let bulb_c = pos2(cx, face.bottom() - screw_off - screw_r - 4.0 - bulb_r);
+    if bulb_c.y - tube_top < 30.0 {
+        return;
+    }
+    let y_lo = bulb_c.y - bulb_r - tube_w * 0.8;
+    let y_hi = tube_top + tube_w;
+    let y_of = |f: f32| y_lo + (y_hi - y_lo) * f;
+    let glass = Color32::from_rgb(0xe4, 0xe8, 0xea);
+    let tube = Rect::from_min_max(pos2(cx - tube_w / 2.0, tube_top), pos2(cx + tube_w / 2.0, bulb_c.y));
+    let tr = CornerRadius::same((tube_w / 2.0) as u8);
+    p.rect_filled(tube, tr, glass);
+    p.rect_stroke(tube, tr, Stroke::new(0.8_f32, Color32::from_rgb(0x9a, 0x9a, 0x92)), StrokeKind::Outside);
+    p.circle_filled(bulb_c, bulb_r + 1.0, Color32::from_rgb(0x9a, 0x9a, 0x92));
+    p.circle_filled(bulb_c, bulb_r, red);
+    let col_w = tube_w * 0.42;
+    if let Some(f) = frac {
+        let col = Rect::from_min_max(pos2(cx - col_w / 2.0, y_of(f)), pos2(cx + col_w / 2.0, bulb_c.y));
+        p.rect_filled(col, 0.0, red);
+    }
+    // Glass highlights.
+    p.line_segment(
+        [pos2(tube.left() + tube_w * 0.22, tube.top() + tube_w), pos2(tube.left() + tube_w * 0.22, bulb_c.y - bulb_r)],
+        Stroke::new((tube_w * 0.14).max(1.0), Color32::from_white_alpha(150)),
+    );
+    p.circle_filled(bulb_c + vec2(-bulb_r * 0.35, -bulb_r * 0.35), bulb_r * 0.28, Color32::from_white_alpha(120));
+
+    // Scale(s): °C, and °F on the other side.
+    let ticks = cfg.ticks.clamp(1, 20);
+    let minor = cfg.minor_ticks.min(9);
+    let total = ticks * (minor + 1);
+    let major_len = tube_w * 1.4;
+    let step = (hi - lo) / ticks as f64;
+    let side = if dual { -1.0 } else { 1.0 }; // °C goes left when °F takes the right
+    let x0 = cx + side * (tube_w / 2.0 + 2.0);
+    let sfont = FontId::proportional(font);
+    for i in 0..=total {
+        let y = y_of(i as f32 / total as f32);
+        let major = i % (minor + 1) == 0;
+        let len = if major { major_len } else { major_len * 0.55 };
+        p.line_segment([pos2(x0, y), pos2(x0 + side * len, y)], Stroke::new(if major { 1.2_f32 } else { 0.8_f32 }, ink));
+    }
+    if (y_lo - y_hi) / ticks as f32 >= font * 1.05 {
+        for i in 0..=ticks {
+            let v = lo + step * i as f64;
+            let y = y_of(i as f32 / ticks as f32);
+            let align = if dual { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+            p.text(pos2(x0 + side * (major_len + 2.0), y), align, tick_label(v, step), sfont.clone(), ink);
+        }
+    }
+    let unit_c = if dual { "\u{b0}C" } else { cfg.unit.trim() };
+    let unit_c = if unit_c.is_empty() { "\u{b0}C" } else { unit_c };
+    p.text(pos2(x0 + side * (major_len * 0.5), unit_y), Align2::CENTER_CENTER, unit_c, sfont.clone(), ink);
+    if dual {
+        // °F ticks at round Fahrenheit values over the same height.
+        let to_f = |c: f64| c * 9.0 / 5.0 + 32.0;
+        let (flo, fhi) = (to_f(lo), to_f(hi));
+        // Label every `fstep` degrees, as close as the height allows.
+        let px_per_f = (y_lo - y_hi) / (fhi - flo) as f32;
+        let fstep = [1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0]
+            .into_iter()
+            .find(|s| *s as f32 * px_per_f >= font * 1.25)
+            .unwrap_or(200.0);
+        let xr = cx + tube_w / 2.0 + 2.0;
+        let fy = |fv: f64| y_lo + (y_hi - y_lo) * ((fv - flo) / (fhi - flo)) as f32;
+        let mut v = (flo / fstep).ceil() * fstep;
+        while v <= fhi + 1e-9 {
+            let y = fy(v);
+            p.line_segment([pos2(xr, y), pos2(xr + major_len, y)], Stroke::new(1.2_f32, ink));
+            p.text(pos2(xr + major_len + 2.0, y), Align2::LEFT_CENTER, tick_label(v, fstep), sfont.clone(), ink);
+            let half = v + fstep / 2.0;
+            if half <= fhi {
+                let yh = fy(half);
+                p.line_segment([pos2(xr, yh), pos2(xr + major_len * 0.55, yh)], Stroke::new(0.8_f32, ink));
+            }
+            v += fstep;
+        }
+        p.text(pos2(xr + major_len * 0.5, unit_y), Align2::CENTER_CENTER, "\u{b0}F", sfont, ink);
+    }
+}
+
 /// A vertical thermometer: bulb, tube, colored "mercury" and a scale.
 fn draw_thermometer(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val: Option<f64>, accent: Color32) {
     let (lo, hi) = cfg.range();
@@ -2418,7 +2819,8 @@ fn draw_thermometer(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCf
     // Shift left a little so tube + labels are centered together.
     let label_room = if ticks > 0 { tube_w * 0.6 + font * 2.2 } else { 0.0 };
     let cx = area.center().x - label_room / 2.0;
-    let bulb_c = pos2(cx, area.bottom() - bulb_r - 1.0);
+    // Room below the bulb for its glass rim (+2) and outline.
+    let bulb_c = pos2(cx, area.bottom() - bulb_r - 4.5);
     let tube_top = area.top() + tube_w / 2.0;
     // Scale runs from just above the bulb to just below the tube's end.
     let y_lo = bulb_c.y - bulb_r - tube_w * 0.3;
@@ -2793,9 +3195,42 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
             ui.add(egui::DragValue::new(&mut c.font_size).range(8.0..=120.0));
             ui.end_row();
         }
+        Kind::Light => {
+            range_rows(ui, c, false);
+            ui.label("");
+            ui.label(RichText::new("Logarithmic: each step of the scale is ten times brighter. Min must be above 0.").size(11.0).weak());
+            ui.end_row();
+            text_row(ui, "Unit", &mut c.unit, "lx");
+            ui.label("Number");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut c.decimals).range(-1..=4).prefix("decimals "));
+                ui.label(RichText::new("-1 = automatic").weak());
+                ui.checkbox(&mut c.si_prefix, "Auto prefix (klx)");
+            });
+            ui.end_row();
+            multi_row(ui, "Levels", &mut c.levels, "lux=description, one per line, e.g.\n400=Office lighting\n10000=Daylight");
+            ui.label("");
+            if ui.small_button("Typical levels").clicked() {
+                c.levels = DEFAULT_LIGHT_LEVELS.into();
+            }
+            ui.end_row();
+        }
         Kind::Gauge | Kind::Thermometer => {
             range_rows(ui, c, false);
             display_rows(ui, c);
+            if c.kind == Kind::Gauge {
+                ui.label("Pointer");
+                ui.checkbox(&mut c.pointer, "Marker and wedge at the value");
+                ui.end_row();
+            } else {
+                ui.label("Style");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut c.classic, "Classic (brass and glass)");
+                    ui.add_enabled(c.classic, egui::Checkbox::new(&mut c.fahrenheit_scale, "Add a \u{b0}F scale"))
+                        .on_hover_text("Values must be in \u{b0}C");
+                });
+                ui.end_row();
+            }
             ui.label("Tick marks");
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut c.ticks).range(0..=20).prefix("divisions "));
@@ -2910,6 +3345,8 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
                         ui.add(egui::DragValue::new(&mut c.segments).range(4..=60).prefix("segments "));
                         ui.checkbox(&mut c.vertical, "Vertical");
                         ui.checkbox(&mut c.peak_hold, "Peak hold");
+                        ui.checkbox(&mut c.log_scale, "Logarithmic")
+                            .on_hover_text("For values spanning several powers of ten (light, sound, radio). Min must be above 0.");
                     });
                     ui.end_row();
                 }
@@ -2992,6 +3429,17 @@ fn display_rows(ui: &mut egui::Ui, c: &mut WidgetCfg) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_labels_and_light() {
+        assert_eq!(tick_label(-2.5, 2.5), "-2.5");
+        assert_eq!(tick_label(2.0, 1.0), "2");
+        assert_eq!(tick_label(0.25, 0.25), "0.25");
+        assert_eq!(tick_label(-0.0000001, 2.5), "0");
+        let l = light_levels(DEFAULT_LIGHT_LEVELS);
+        assert_eq!(l.iter().rev().find(|(v, _)| 640.0 >= *v).unwrap().1, "Office lighting");
+        assert_eq!(l.first().unwrap().1, "Dark");
+    }
 
     #[test]
     fn energy_drums() {

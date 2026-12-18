@@ -22,12 +22,13 @@ It is a single binary with no Python, no GTK, and no web runtime.
 | Switch | the state topic, matched against its "on" and "off" state values (`ON`/`OFF` by default; after the JSON path, if set) | its own "send when on/off" payloads, verbatim and in any format (for example `1`, `set light on`, `{"power":true}`); empty means the state value is sent |
 | Slider (scale) | a number | the value (horizontal or vertical, min/max/step). It sends on release, or continuously while dragging. |
 | Text / value | anything | – (format template like `{value} °C`, decimals, value names `1=Open`) |
-| Gauge | a number | – (240° arc, min/max; optional numbered tick marks with minor ticks; optional cold→hot colors from blue to red) |
-| Thermometer | a number | – (tube with a colored column and a scale; defaults to −10…40 °C with cold→hot colors) |
-| Analog meter (V/A) | a number | – (moving-coil panel meter: cream dial, unit on the face, smoothly moving needle, colored zone bands) |
+| Gauge | a number | – (240° arc, min/max; optional numbered tick marks with minor ticks; optional cold→hot colors from blue to red; a pointer marks the value) |
+| Thermometer | a number | – (tube with a colored column and a scale; defaults to −10…40 °C with cold→hot colors. **Classic** style: ivory plate in a brass rim with red spirit, optionally with a second °F scale) |
+| Analog meter (V/A) | a number | – (moving-coil panel meter: cream dial, unit on the face, smoothly moving needle, colored zone bands; ranges that cross zero get a bold zero mark and the needle rests there) |
 | Digital readout (LCD) | a number | – (7-segment multimeter display; optional min/max since start) |
-| LED bar meter | a number | – (green/yellow/red segments, horizontal or vertical, 3-second peak hold) |
+| LED bar meter | a number | – (green/yellow/red segments, horizontal or vertical, 3-second peak hold, optional logarithmic scale) |
 | Energy meter (kWh counter) | an ever-increasing total, e.g. kWh | – (classic rolling digit drums with red decimal drums; an optional spinning disc and power readout estimated from how fast the total rises; an optional monthly total) |
+| Light meter (lux) | a light level | – (logarithmic scale from night to sunlight, with a pointer and a description such as "Office lighting"; the levels are editable) |
 | Progress bar | a number | – |
 | LED indicator | on/off payloads | – |
 | Text input | – | the typed text (through a template) |
