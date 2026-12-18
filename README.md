@@ -31,8 +31,8 @@ It is a single binary with no Python, no GTK, and no web runtime.
 | Time picker | `HH:MM` (also inside JSON) | the chosen time as `HH:MM`, minutes in a configurable step |
 | Text / value | anything | – (format template like `{value} °C`, decimals, value names `1=Open`) |
 | Gauge | a number | – (240° arc, min/max; optional numbered tick marks with minor ticks; optional cold→hot colors from blue to red; a pointer marks the value) |
-| Thermometer | a number | – (tube with a colored column and a scale; defaults to −10…40 °C with cold→hot colors. **Classic** style: ivory plate in a brass rim with red spirit, optionally with a second °F scale) |
-| Analog meter (V/A) | a number | – (moving-coil panel meter: cream dial, unit on the face, smoothly moving needle, colored zone bands; ranges that cross zero get a bold zero mark and the needle rests there) |
+| Thermometer | a number | – (tube with a colored column and a scale; defaults to −10…40 °C with cold→hot colors. **Classic** style: ivory plate in a brass rim with red spirit, optionally with a second °F scale. Either style can lie **horizontal**, bulb on the left) |
+| Analog meter (V/A) | a number | – (moving-coil panel meter: cream dial, unit on the face, smoothly moving needle, colored zone bands; ranges that cross zero get a bold zero mark and the needle rests there. The scale is numbered at whole values by default; turn off **Whole numbers** to split the range exactly into the divisions) |
 | Digital readout (LCD) | a number | – (7-segment multimeter display; optional min/max since start) |
 | LED bar meter | a number | – (green/yellow/red segments, horizontal or vertical, 3-second peak hold, optional logarithmic scale) |
 | Energy meter (kWh counter) | an ever-increasing total, e.g. kWh | – (classic rolling digit drums with red decimal drums; an optional spinning disc and power readout estimated from how fast the total rises; an optional monthly total; optional bars of the use per day or per month, which switch with a click) |
