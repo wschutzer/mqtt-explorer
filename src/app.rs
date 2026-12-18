@@ -1,0 +1,1347 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Main window: connection bar, Explorer tab and Dashboard tab.
+
+use crate::config::{self, Config};
+use crate::dashboard::{self, named_color, DashAction, DashCtx, DashUi, Dashboard, Editor, Kind, WState, WidgetCfg};
+use crate::script::{Engine, Event, ScriptAction};
+use crate::mqtt::{ConnectParams, Link, LinkState, NetEvent};
+use crate::topics::{Msg, TopicTree};
+use crate::util::*;
+use egui::{pos2, vec2, Align, Align2, Color32, FontId, Id, Key, Layout, Modifiers, Rect, RichText, Sense, Stroke, TextEdit};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+const MAX_PER_FRAME: usize = 2000;
+const MAX_TOPICS: usize = 5000;
+const MAX_LOG_LINES: usize = 2000;
+const LOG_PREVIEW: usize = 200;
+const ROW_H: f32 = 20.0;
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Explorer,
+    Dashboard,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum SideTab {
+    Details,
+    Log,
+}
+
+pub struct App {
+    cfg: Config,
+    port_text: String,
+    link: Link,
+    rx: Receiver<NetEvent>,
+    /// The user asked for a connection (it may still be connecting).
+    active: bool,
+    state: LinkState,
+    status: String,
+    tab: Tab,
+
+    // Explorer
+    tree: TopicTree,
+    selected: Option<usize>,
+    tree_filter: String,
+    sub_input: String,
+    sub_qos: u8,
+    pub_payload: String,
+    side_tab: SideTab,
+    detail_cache: Option<(usize, u64, String)>,
+    log: VecDeque<String>,
+    log_pause: bool,
+    log_scroll: bool,
+    log_filter: String,
+    confirm_clear: Option<String>,
+
+    // Dashboard
+    states: HashMap<u64, WState>,
+    dui: DashUi,
+    next_id: u64,
+    engine: Option<Engine>,
+    /// Next run time of each widget's timer script.
+    timers: HashMap<u64, f64>,
+    share_open: bool,
+    share_topic: String,
+    share_retain: bool,
+    load_open: bool,
+    load_filter: String,
+    load_follow: bool,
+    /// Dashboards seen on the load filter: topic -> dashboard.
+    found: BTreeMap<String, Dashboard>,
+
+    // Status bar
+    info: String,
+    total: u64,
+    rate_count: u64,
+    rate_t0: f64,
+    rate: f64,
+    limit_warned: bool,
+
+    dirty: bool,
+    last_save: f64,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let (cfg, warning) = config::load();
+        let (link, rx) = Link::new(cc.egui_ctx.clone());
+        if cfg.zoom > 0.3 && cfg.zoom < 4.0 {
+            cc.egui_ctx.set_zoom_factor(cfg.zoom);
+        }
+        let next_id = cfg
+            .dashboards
+            .iter()
+            .flat_map(|d| d.widgets.iter().map(|w| w.id))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let start_tab = if cfg.last_tab == "dashboard" { Tab::Dashboard } else { Tab::Explorer };
+        let (engine, engine_error) = match Engine::new() {
+            Ok(e) => (Some(e), None),
+            Err(e) => (None, Some(format!("Scripts are disabled: {e}"))),
+        };
+        let mut app = App {
+            port_text: cfg.port.to_string(),
+            cfg,
+            link,
+            rx,
+            active: false,
+            state: LinkState::Disconnected,
+            status: "Disconnected".into(),
+            tab: start_tab,
+            tree: TopicTree::default(),
+            selected: None,
+            tree_filter: String::new(),
+            sub_input: "#".into(),
+            sub_qos: 0,
+            pub_payload: String::new(),
+            side_tab: SideTab::Details,
+            detail_cache: None,
+            log: VecDeque::new(),
+            log_pause: false,
+            log_scroll: true,
+            log_filter: String::new(),
+            confirm_clear: None,
+            states: HashMap::new(),
+            dui: DashUi::default(),
+            next_id,
+            engine,
+            timers: HashMap::new(),
+            share_open: false,
+            share_topic: String::new(),
+            share_retain: true,
+            load_open: false,
+            load_filter: "mqtt-explorer/dashboard/#".into(),
+            load_follow: true,
+            found: BTreeMap::new(),
+            info: warning.or(engine_error).unwrap_or_default(),
+            total: 0,
+            rate_count: 0,
+            rate_t0: now(),
+            rate: 0.0,
+            limit_warned: false,
+            dirty: false,
+            last_save: now(),
+        };
+        // Make sure widget ids are unique (hand-edited files, imports).
+        let mut seen = std::collections::HashSet::new();
+        for d in &mut app.cfg.dashboards {
+            for w in &mut d.widgets {
+                if w.id == 0 || !seen.insert(w.id) {
+                    w.id = app.next_id;
+                    app.next_id += 1;
+                    seen.insert(w.id);
+                }
+            }
+        }
+        app.sync_subscriptions();
+        if app.cfg.auto_connect {
+            app.connect();
+        }
+        app
+    }
+
+    // ---------------------------------------------------------- connection --
+
+    fn connect(&mut self) {
+        let host = self.cfg.host.trim().to_string();
+        let port = match self.port_text.trim().parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                self.info = "Port must be a number from 1 to 65535.".into();
+                return;
+            }
+        };
+        if host.is_empty() {
+            self.info = "Please enter a host.".into();
+            return;
+        }
+        if self.cfg.client_id.trim().is_empty() {
+            self.cfg.client_id = config::random_client_id();
+        }
+        self.cfg.port = port;
+        let params = ConnectParams {
+            host: host.clone(),
+            port,
+            client_id: self.cfg.client_id.clone(),
+            username: self.cfg.username.clone(),
+            password: self.cfg.password.clone(),
+            tls: self.cfg.tls,
+            tls_accept_any: self.cfg.tls_accept_any,
+        };
+        match self.link.connect(params) {
+            Ok(()) => {
+                self.active = true;
+                self.set_status(LinkState::Connecting, format!("Connecting to {host}:{port}\u{2026}"));
+                self.dirty = true;
+            }
+            Err(e) => {
+                self.link.disconnect();
+                self.set_status(LinkState::Error, format!("Could not start connection: {e}"));
+            }
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.link.disconnect();
+        self.active = false;
+        self.set_status(LinkState::Disconnected, "Disconnected".into());
+    }
+
+    fn set_status(&mut self, state: LinkState, text: String) {
+        self.state = state;
+        self.status = text;
+    }
+
+    /// Broker subscriptions = the user's filters + every widget's state topic.
+    fn sync_subscriptions(&mut self) {
+        let mut want: BTreeMap<String, u8> = self.cfg.subscriptions.clone();
+        for d in &self.cfg.dashboards {
+            for w in &d.widgets {
+                let t = w.sub_topic.trim();
+                if w.kind.subscribes() && valid_filter(t) {
+                    let q = want.entry(t.to_string()).or_insert(w.qos);
+                    *q = (*q).max(w.qos);
+                }
+            }
+            if d.follow && valid_filter(&d.source_topic) {
+                want.entry(d.source_topic.clone()).or_insert(1);
+            }
+        }
+        if self.load_open && valid_filter(self.load_filter.trim()) {
+            want.entry(self.load_filter.trim().to_string()).or_insert(1);
+        }
+        self.link.set_subscriptions(want);
+    }
+
+    // ------------------------------------------------------------ messages --
+
+    fn poll_network(&mut self, ctx: &egui::Context) {
+        let mut handled = 0;
+        while handled < MAX_PER_FRAME {
+            let Ok(ev) = self.rx.try_recv() else { break };
+            handled += 1;
+            match ev {
+                NetEvent::Status { gen, state, text } => {
+                    if self.link.is_current(gen) {
+                        self.link.connected = state == LinkState::Connected;
+                        self.set_status(state, text);
+                    }
+                }
+                NetEvent::Msg { gen, topic, payload, qos, retain, ts, size } => {
+                    if self.link.is_current(gen) {
+                        self.on_message(topic, payload, qos, retain, ts, size);
+                    }
+                }
+            }
+        }
+        if handled == MAX_PER_FRAME {
+            ctx.request_repaint(); // more waiting
+        }
+        let t = now();
+        if t - self.rate_t0 >= 1.0 {
+            self.rate = self.rate_count as f64 / (t - self.rate_t0);
+            self.rate_count = 0;
+            self.rate_t0 = t;
+        }
+        if self.active {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    fn on_message(&mut self, topic: String, payload: Vec<u8>, qos: u8, retain: bool, ts: f64, size: usize) {
+        self.total += 1;
+        self.rate_count += 1;
+        if let Some(e) = &self.engine {
+            e.note_message(&topic, &payload);
+        }
+        for d in &self.cfg.dashboards {
+            for w in &d.widgets {
+                let f = w.sub_topic.trim();
+                if !f.is_empty() && w.kind.subscribes() && topic_matches(f, &topic) {
+                    let st = self.states.entry(w.id).or_default();
+                    deliver(self.engine.as_ref(), w, st, &topic, &payload, ts);
+                }
+            }
+        }
+        self.flush_script_actions();
+        self.shared_dashboard_message(&topic, &payload, size);
+        if !self.log_pause {
+            let f = self.log_filter.trim().to_lowercase();
+            if f.is_empty() || topic.to_lowercase().contains(&f) {
+                self.log.push_back(format!(
+                    "{}  {}{}  {}",
+                    fmt_time(ts),
+                    topic,
+                    if retain { " [R]" } else { "" },
+                    preview(&payload, LOG_PREVIEW)
+                ));
+                while self.log.len() > MAX_LOG_LINES {
+                    self.log.pop_front();
+                }
+            }
+        }
+        let msg = Msg { ts, payload, qos, retain, size };
+        if self.tree.add(&topic, msg, MAX_TOPICS).is_none() && !self.limit_warned {
+            self.limit_warned = true;
+            self.info = format!(
+                "Topic limit ({MAX_TOPICS}) reached \u{2013} new topics are ignored. Use a narrower subscription."
+            );
+        }
+    }
+
+    /// Give a widget the last value already received on its topic.
+    fn seed_widget(&mut self, id: u64) {
+        let Some(w) = self.cfg.dashboards.iter().flat_map(|d| d.widgets.iter()).find(|w| w.id == id) else {
+            return;
+        };
+        let filter = w.sub_topic.trim();
+        if filter.is_empty() || !w.kind.subscribes() {
+            return;
+        }
+        let st = self.states.entry(id).or_default();
+        let mut msgs: Vec<(&str, &Msg)> = Vec::new();
+        for node in &self.tree.nodes {
+            if node.count > 0 && topic_matches(filter, &node.path) {
+                let take = if matches!(w.kind, Kind::Chart | Kind::Log) { node.history.len() } else { 1 };
+                for m in node.history.iter().rev().take(take) {
+                    msgs.push((&node.path, m));
+                }
+            }
+        }
+        msgs.sort_by(|a, b| a.1.ts.total_cmp(&b.1.ts));
+        for (topic, m) in msgs {
+            deliver(self.engine.as_ref(), w, st, topic, &m.payload, m.ts);
+        }
+        // Replaying old messages must not make scripts publish again.
+        if let Some(e) = &self.engine {
+            e.take_actions();
+        }
+    }
+
+    /// Carry out what scripts asked for (publish, log).
+    fn flush_script_actions(&mut self) {
+        let Some(e) = &self.engine else { return };
+        for a in e.take_actions() {
+            match a {
+                ScriptAction::Publish { topic, payload, retain, qos } => {
+                    if valid_topic(&topic) {
+                        self.publish(&topic, payload.as_bytes(), qos, retain);
+                    } else {
+                        self.info = format!("Script tried to publish to an invalid topic \u{201c}{topic}\u{201d}");
+                    }
+                }
+                ScriptAction::Log(text) => {
+                    self.log.push_back(format!("{}  [script]  {}", fmt_time(now()), text));
+                    while self.log.len() > MAX_LOG_LINES {
+                        self.log.pop_front();
+                    }
+                    self.info = format!("Script: {text}");
+                }
+            }
+        }
+    }
+
+    /// Run due "on timer" scripts and schedule the next wake-up.
+    fn run_timers(&mut self, ctx: &egui::Context) {
+        let Some(e) = &self.engine else { return };
+        let t = now();
+        let mut next_wake = f64::MAX;
+        let mut alive = HashSet::new();
+        for d in &self.cfg.dashboards {
+            for w in &d.widgets {
+                if w.on_timer.trim().is_empty() {
+                    continue;
+                }
+                alive.insert(w.id);
+                let interval = w.timer_secs.max(0.2);
+                let due = self.timers.entry(w.id).or_insert(t + interval);
+                if t >= *due {
+                    *due = t + interval;
+                    let st = self.states.entry(w.id).or_default();
+                    let mut ev = Event {
+                        payload: st.value.clone().unwrap_or_default(),
+                        topic: w.publish_topic().to_string(),
+                        ..Default::default()
+                    };
+                    let res = e.run(w.id, &w.on_timer, &mut ev);
+                    if res.is_ok() {
+                        if ev.text.is_some() {
+                            st.disp_text = ev.text.clone();
+                        }
+                        if let Some(c) = ev.color.as_deref().and_then(named_color) {
+                            st.disp_color = Some(c);
+                        }
+                    }
+                    record(st, "on timer", res);
+                }
+                next_wake = next_wake.min(*due);
+            }
+        }
+        self.timers.retain(|id, _| alive.contains(id));
+        self.flush_script_actions();
+        if next_wake < f64::MAX {
+            ctx.request_repaint_after(Duration::from_secs_f64((next_wake - t).max(0.01)));
+        }
+    }
+
+    // ------------------------------------------------- shared dashboards --
+
+    fn shared_dashboard_message(&mut self, topic: &str, payload: &[u8], size: usize) {
+        let filter = self.load_filter.trim();
+        if self.load_open && valid_filter(filter) && topic_matches(filter, topic) {
+            if payload.is_empty() {
+                self.found.remove(topic);
+            } else if let Some(d) = parse_shared(payload, size) {
+                self.found.insert(topic.to_string(), d);
+            }
+        }
+        let following: Vec<usize> = self
+            .cfg
+            .dashboards
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.follow && d.source_topic == topic)
+            .map(|(i, _)| i)
+            .collect();
+        if following.is_empty() || payload.is_empty() {
+            return;
+        }
+        if let Some(new) = parse_shared(payload, size) {
+            for i in following {
+                let old_ids: Vec<u64> = self.cfg.dashboards[i].widgets.iter().map(|w| w.id).collect();
+                for id in old_ids {
+                    self.states.remove(&id);
+                }
+                let mut d = new.clone();
+                self.renumber(&mut d);
+                d.source_topic = topic.to_string();
+                d.follow = true;
+                let ids: Vec<u64> = d.widgets.iter().map(|w| w.id).collect();
+                self.info = format!("Dashboard \u{201c}{}\u{201d} updated from {topic}", d.name);
+                self.cfg.dashboards[i] = d;
+                for id in ids {
+                    self.seed_widget(id);
+                }
+            }
+            self.dirty = true;
+            self.sync_subscriptions();
+        }
+    }
+
+    /// Give every widget of `d` a fresh id.
+    fn renumber(&mut self, d: &mut Dashboard) {
+        for w in &mut d.widgets {
+            w.id = self.next_id;
+            self.next_id += 1;
+        }
+    }
+
+    fn share_window(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.dui.share_request) {
+            let d = &self.cfg.dashboards[self.cfg.current_dashboard.min(self.cfg.dashboards.len() - 1)];
+            self.share_topic = if d.source_topic.is_empty() {
+                format!("mqtt-explorer/dashboard/{}", slug(&d.name))
+            } else {
+                d.source_topic.clone()
+            };
+            self.share_open = true;
+        }
+        if !self.share_open {
+            return;
+        }
+        let idx = self.cfg.current_dashboard.min(self.cfg.dashboards.len() - 1);
+        let mut open = true;
+        let mut publish = false;
+        let mut remove = false;
+        let (name, scripts) = {
+            let d = &self.cfg.dashboards[idx];
+            (d.name.clone(), d.widgets.iter().filter(|w| w.has_scripts()).count())
+        };
+        egui::Window::new("Share dashboard via MQTT").open(&mut open).collapsible(false).default_width(460.0).show(ctx, |ui| {
+            ui.label(format!("Publishes \u{201c}{name}\u{201d} (layout, widgets and their scripts) as JSON."));
+            ui.label("Other terminals load it with \u{201c}Load from MQTT\u{2026}\u{201d} and can follow later changes.");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Topic");
+                ui.add(TextEdit::singleline(&mut self.share_topic).desired_width(320.0));
+            });
+            ui.checkbox(&mut self.share_retain, "Retain (so terminals that connect later still get it)");
+            if scripts > 0 {
+                ui.label(RichText::new(format!("{scripts} widget(s) have scripts; they are shared too.")).weak());
+            }
+            if !self.link.connected {
+                ui.colored_label(ui.visuals().warn_fg_color, "Not connected to a broker.");
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let ok = valid_topic(self.share_topic.trim()) && self.link.connected;
+                if ui.add_enabled(ok, egui::Button::new("Publish")).clicked() {
+                    publish = true;
+                }
+                if ui
+                    .add_enabled(ok, egui::Button::new("Remove shared copy"))
+                    .on_hover_text("Publish an empty retained message, so the broker forgets the dashboard")
+                    .clicked()
+                {
+                    remove = true;
+                }
+            });
+        });
+        let topic = self.share_topic.trim().to_string();
+        if publish {
+            let mut d = self.cfg.dashboards[idx].clone();
+            d.source_topic.clear();
+            d.follow = false;
+            let doc = serde_json::json!({ "mqtt_explorer_dashboard": 1, "dashboard": d });
+            let payload = serde_json::to_vec(&doc).unwrap_or_default();
+            if self.publish(&topic, &payload, 1, self.share_retain) {
+                self.info = format!("Dashboard \u{201c}{name}\u{201d} shared on {topic} ({} bytes)", payload.len());
+                let d = &mut self.cfg.dashboards[idx];
+                d.source_topic = topic;
+                d.follow = false;
+                self.dirty = true;
+            }
+        } else if remove && self.publish(&topic, b"", 1, true) {
+            self.info = format!("Shared dashboard on {topic} removed from the broker");
+        }
+        self.share_open = open;
+    }
+
+    fn load_window(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.dui.load_request) && !self.load_open {
+            self.load_open = true;
+            self.found.clear();
+            self.sync_subscriptions();
+        }
+        if !self.load_open {
+            return;
+        }
+        let mut open = true;
+        let mut add: Option<String> = None;
+        let mut refilter = false;
+        egui::Window::new("Load dashboard from MQTT").open(&mut open).collapsible(false).default_width(520.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Topic filter");
+                let r = ui.add(TextEdit::singleline(&mut self.load_filter).desired_width(300.0));
+                if r.lost_focus() || ui.button("Look").clicked() {
+                    refilter = true;
+                }
+            });
+            ui.checkbox(&mut self.load_follow, "Follow: update automatically when a new version is published");
+            if !self.link.connected {
+                ui.colored_label(ui.visuals().warn_fg_color, "Not connected to a broker.");
+            }
+            ui.separator();
+            if self.found.is_empty() {
+                ui.label(RichText::new("Waiting for shared dashboards\u{2026} (retained ones arrive right away)").weak());
+            }
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (topic, d) in &self.found {
+                    let scripts = d.widgets.iter().filter(|w| w.has_scripts()).count();
+                    ui.horizontal(|ui| {
+                        if ui.button("Add").clicked() {
+                            add = Some(topic.clone());
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&d.name).strong());
+                            ui.label(RichText::new(format!("{topic}  \u{b7}  {} widgets", d.widgets.len())).weak().size(11.5));
+                            if scripts > 0 {
+                                ui.colored_label(
+                                    ui.visuals().warn_fg_color,
+                                    format!("\u{26a0} {scripts} widget(s) run scripts, which can publish to any topic. Only add dashboards you trust."),
+                                );
+                            }
+                        });
+                    });
+                    ui.separator();
+                }
+            });
+        });
+        if refilter {
+            self.found.clear();
+            self.sync_subscriptions();
+        }
+        if let Some(topic) = add {
+            if let Some(mut d) = self.found.get(&topic).cloned() {
+                self.renumber(&mut d);
+                d.source_topic = topic.clone();
+                d.follow = self.load_follow;
+                let ids: Vec<u64> = d.widgets.iter().map(|w| w.id).collect();
+                self.info = format!("Dashboard \u{201c}{}\u{201d} loaded from {topic}", d.name);
+                self.cfg.dashboards.push(d);
+                self.cfg.current_dashboard = self.cfg.dashboards.len() - 1;
+                for id in ids {
+                    self.seed_widget(id);
+                }
+                self.dirty = true;
+                open = false;
+            }
+        }
+        if !open {
+            self.load_open = false;
+            self.found.clear();
+            self.sync_subscriptions();
+        }
+    }
+
+    fn publish(&mut self, topic: &str, payload: &[u8], qos: u8, retain: bool) -> bool {
+        match self.link.publish(topic, payload.to_vec(), qos, retain) {
+            Ok(()) => {
+                self.info = format!("Published {} bytes to {} at {}", payload.len(), topic, fmt_time(now()));
+                true
+            }
+            Err(e) => {
+                self.info = format!("Publish to {topic} failed: {e}");
+                false
+            }
+        }
+    }
+
+    fn save(&mut self, ctx: &egui::Context) {
+        self.cfg.zoom = ctx.zoom_factor();
+        if let Err(e) = config::save(&self.cfg) {
+            self.info = format!("Could not save settings: {e}");
+        }
+        self.dirty = false;
+        self.last_save = now();
+    }
+
+    // ------------------------------------------------------------------ UI --
+
+    fn connection_bar(&mut self, ui: &mut egui::Ui) {
+        let editable = !self.active;
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                ui.label("Host");
+                ui.add(TextEdit::singleline(&mut self.cfg.host).desired_width(150.0));
+                ui.label("Port");
+                ui.add(TextEdit::singleline(&mut self.port_text).desired_width(50.0));
+                if ui.checkbox(&mut self.cfg.tls, "TLS").changed() {
+                    match (self.cfg.tls, self.port_text.trim()) {
+                        (true, "1883") => self.port_text = "8883".into(),
+                        (false, "8883") => self.port_text = "1883".into(),
+                        _ => {}
+                    }
+                }
+                if self.cfg.tls {
+                    ui.checkbox(&mut self.cfg.tls_accept_any, "Accept self-signed").on_hover_text(
+                        "Accept any server certificate, e.g. a self-generated one.\n\
+                         Traffic is still encrypted, but the server's identity is not checked.",
+                    );
+                }
+                ui.label("Client ID");
+                ui.add(TextEdit::singleline(&mut self.cfg.client_id).desired_width(130.0));
+                ui.label("User");
+                ui.add(TextEdit::singleline(&mut self.cfg.username).desired_width(100.0));
+                ui.label("Password");
+                ui.add(TextEdit::singleline(&mut self.cfg.password).password(true).desired_width(100.0));
+            });
+            ui.checkbox(&mut self.cfg.remember_password, "Remember")
+                .on_hover_text("Store the password in the settings file (readable only by you)");
+            ui.checkbox(&mut self.cfg.auto_connect, "Auto-connect")
+                .on_hover_text("Connect when the program starts");
+            let label = if self.active { "Disconnect" } else { "Connect" };
+            if ui.add(egui::Button::new(RichText::new(label).strong()).min_size(vec2(90.0, 0.0))).clicked() {
+                if self.active {
+                    self.disconnect();
+                } else {
+                    self.connect();
+                }
+            }
+            let color = match self.state {
+                LinkState::Disconnected => Color32::from_gray(136),
+                LinkState::Connecting => Color32::from_rgb(0xe6, 0x95, 0x00),
+                LinkState::Connected => Color32::from_rgb(0x2e, 0x9e, 0x3f),
+                LinkState::Error => Color32::from_rgb(0xd0, 0x30, 0x30),
+            };
+            let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 6.0, color);
+            ui.label(&self.status);
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, Tab::Explorer, RichText::new("  Explorer  ").size(15.0));
+            ui.selectable_value(&mut self.tab, Tab::Dashboard, RichText::new("  Dashboard  ").size(15.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                egui::widgets::global_theme_preference_switch(ui);
+                ui.label(RichText::new("Ctrl +/\u{2212} to zoom").weak().size(11.0));
+            });
+        });
+        ui.add_space(2.0);
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(&self.info).truncate());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut s = format!(
+                    "Topics: {}   Messages: {}   {:.1} msg/s",
+                    self.tree.topic_count, self.total, self.rate
+                );
+                let dropped = self.link.dropped.load(Ordering::Relaxed);
+                if dropped > 0 {
+                    s.push_str(&format!("   Dropped: {dropped}"));
+                }
+                ui.label(s);
+            });
+        });
+    }
+
+    fn explorer(&mut self, ui: &mut egui::Ui) {
+        egui::TopBottomPanel::bottom("publish").resizable(false).show_inside(ui, |ui| self.publish_bar(ui));
+        let width = ui.available_width();
+        let panel = egui::SidePanel::left("tree-panel")
+            .resizable(true)
+            .default_width(width * self.cfg.split.clamp(0.2, 0.8))
+            .width_range(260.0..=(width - 220.0).max(260.0))
+            .show_inside(ui, |ui| self.tree_panel(ui));
+        let frac = panel.response.rect.width() / width.max(1.0);
+        if (frac - self.cfg.split).abs() > 0.01 {
+            self.cfg.split = frac;
+            self.dirty = true;
+        }
+        egui::CentralPanel::default().show_inside(ui, |ui| self.side_panel(ui));
+    }
+
+    fn tree_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.strong("Subscriptions");
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 170.0).max(60.0);
+            let r = ui.add(TextEdit::singleline(&mut self.sub_input).desired_width(w).hint_text("# or sensors/+/temp"));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            egui::ComboBox::from_id_salt("sub-qos")
+                .width(56.0)
+                .selected_text(format!("QoS {}", self.sub_qos))
+                .show_ui(ui, |ui| {
+                    for q in 0..=2u8 {
+                        ui.selectable_value(&mut self.sub_qos, q, format!("QoS {q}"));
+                    }
+                });
+            if ui.button("Subscribe").clicked() || enter {
+                let f = self.sub_input.trim().to_string();
+                if valid_filter(&f) {
+                    self.cfg.subscriptions.insert(f.clone(), self.sub_qos);
+                    self.sync_subscriptions();
+                    self.dirty = true;
+                    self.info = if self.link.connected {
+                        format!("Subscribed to {f}")
+                    } else {
+                        format!("Will subscribe to {f} once connected")
+                    };
+                } else {
+                    self.info = "Not a valid topic filter. Examples:  #    sensors/#    home/+/temperature".into();
+                }
+            }
+        });
+        let mut remove = None;
+        egui::ScrollArea::vertical().id_salt("subs").max_height(70.0).auto_shrink([false, true]).show(ui, |ui| {
+            if self.cfg.subscriptions.is_empty() {
+                ui.label(RichText::new("No subscriptions yet \u{2013} add \u{201c}#\u{201d} to see everything.").weak());
+            }
+            for (f, q) in &self.cfg.subscriptions {
+                ui.horizontal(|ui| {
+                    if ui.small_button("\u{2716}").on_hover_text("Unsubscribe").clicked() {
+                        remove = Some(f.clone());
+                    }
+                    ui.label(RichText::new(f).monospace());
+                    ui.label(RichText::new(format!("QoS {q}")).weak());
+                });
+            }
+        });
+        if let Some(f) = remove {
+            self.cfg.subscriptions.remove(&f);
+            self.sync_subscriptions();
+            self.dirty = true;
+            self.info = format!("Unsubscribed from {f}");
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong("Topics");
+            if ui.button("Expand all").clicked() {
+                self.tree.set_all_open(true);
+            }
+            if ui.button("Collapse all").clicked() {
+                self.tree.set_all_open(false);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Clear").on_hover_text("Forget all received topics").clicked() {
+                    self.tree.clear();
+                    self.selected = None;
+                    self.detail_cache = None;
+                    self.limit_warned = false;
+                }
+                let r = ui.add(TextEdit::singleline(&mut self.tree_filter).hint_text("filter").desired_width(ui.available_width().clamp(60.0, 200.0)));
+                if r.changed() {
+                    self.tree.set_filter(&self.tree_filter);
+                }
+            });
+        });
+        self.tree_view(ui);
+    }
+
+    fn tree_view(&mut self, ui: &mut egui::Ui) {
+        let full = ui.available_rect_before_wrap();
+        let count_w = 56.0;
+        let time_w = 96.0;
+        let name_w = ((full.width() - count_w - time_w) * 0.45).max(80.0);
+        let cols = move |r: Rect| {
+            let a = r.left();
+            let n = Rect::from_min_max(pos2(a, r.top()), pos2(a + name_w, r.bottom()));
+            let v = Rect::from_min_max(pos2(n.right() + 6.0, r.top()), pos2(r.right() - count_w - time_w - 6.0, r.bottom()));
+            let c = Rect::from_min_max(pos2(r.right() - count_w - time_w, r.top()), pos2(r.right() - time_w - 8.0, r.bottom()));
+            let t = Rect::from_min_max(pos2(r.right() - time_w, r.top()), r.right_bottom());
+            (n, v, c, t)
+        };
+        // Header
+        let (hr, _) = ui.allocate_exact_size(vec2(full.width(), ROW_H), Sense::hover());
+        let (n, v, c, t) = cols(hr);
+        let hf = FontId::proportional(13.0);
+        let hc = ui.visuals().strong_text_color();
+        let p = ui.painter();
+        p.text(pos2(n.left() + 4.0, n.center().y), Align2::LEFT_CENTER, "Topic", hf.clone(), hc);
+        p.text(pos2(v.left(), v.center().y), Align2::LEFT_CENTER, "Last value", hf.clone(), hc);
+        p.text(pos2(c.right(), c.center().y), Align2::RIGHT_CENTER, "Msgs", hf.clone(), hc);
+        p.text(pos2(t.left(), t.center().y), Align2::LEFT_CENTER, "Last seen", hf, hc);
+        p.line_segment([hr.left_bottom(), hr.right_bottom()], ui.visuals().widgets.noninteractive.bg_stroke);
+
+        let n_rows = self.tree.rows().len();
+        let mut toggle = None;
+        let mut select = None;
+        let mut use_topic = None;
+        let tree = &mut self.tree;
+        let rows = tree.rows().to_vec();
+        let selected = self.selected;
+        egui::ScrollArea::both().id_salt("tree").auto_shrink([false; 2]).show_rows(ui, ROW_H, n_rows, |ui, range| {
+            let vis = ui.visuals().clone();
+            for &idx in &rows[range] {
+                let node = &tree.nodes[idx];
+                let (rect, resp) = ui.allocate_exact_size(vec2(full.width().max(ui.available_width()), ROW_H), Sense::click());
+                let p = ui.painter_at(rect);
+                if selected == Some(idx) {
+                    p.rect_filled(rect, 2.0, vis.selection.bg_fill);
+                } else if resp.hovered() {
+                    p.rect_filled(rect, 2.0, vis.widgets.hovered.weak_bg_fill);
+                }
+                let (n, v, c, t) = cols(rect);
+                let indent = 4.0 + 16.0 * node.depth as f32;
+                let arrow = Rect::from_center_size(pos2(n.left() + indent + 6.0, n.center().y), vec2(12.0, 12.0));
+                let fg = if selected == Some(idx) { vis.selection.stroke.color } else { vis.text_color() };
+                if !node.children.is_empty() {
+                    let ac = arrow.center();
+                    let pts = if node.open {
+                        vec![ac + vec2(-4.5, -2.5), ac + vec2(4.5, -2.5), ac + vec2(0.0, 3.5)]
+                    } else {
+                        vec![ac + vec2(-2.5, -4.5), ac + vec2(3.5, 0.0), ac + vec2(-2.5, 4.5)]
+                    };
+                    p.add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
+                }
+                let name_color = if node.count > 0 { fg } else { fg.gamma_multiply(0.7) };
+                let font = FontId::proportional(14.0);
+                p.with_clip_rect(n).text(pos2(arrow.right() + 4.0, n.center().y), Align2::LEFT_CENTER, &node.name, font.clone(), name_color);
+                if node.count > 0 {
+                    let mono = FontId::monospace(12.5);
+                    let weak = if selected == Some(idx) { fg } else { vis.weak_text_color() };
+                    p.with_clip_rect(v).text(pos2(v.left(), v.center().y), Align2::LEFT_CENTER, &node.preview, mono.clone(), fg);
+                    p.text(pos2(c.right(), c.center().y), Align2::RIGHT_CENTER, node.count.to_string(), mono.clone(), weak);
+                    p.with_clip_rect(t).text(pos2(t.left(), t.center().y), Align2::LEFT_CENTER, &node.time, mono, weak);
+                }
+                if resp.clicked() {
+                    let on_arrow = resp.interact_pointer_pos().is_some_and(|q| q.x <= arrow.right() + 2.0);
+                    if on_arrow && !node.children.is_empty() {
+                        toggle = Some(idx);
+                    } else {
+                        select = Some(idx);
+                    }
+                }
+                if resp.double_clicked() {
+                    if node.count > 0 {
+                        use_topic = Some(idx);
+                    } else {
+                        toggle = Some(idx);
+                    }
+                }
+            }
+        });
+        if let Some(i) = toggle {
+            self.tree.toggle(i);
+        }
+        if let Some(i) = select {
+            self.selected = Some(i);
+        }
+        if let Some(i) = use_topic {
+            self.cfg.publish_topic = self.tree.nodes[i].path.clone();
+            self.info = format!("Publish topic set to {}", self.cfg.publish_topic);
+        }
+        // Keyboard: up/down/left/right through the tree.
+        if let Some(sel) = self.selected {
+            if !ui.ctx().wants_keyboard_input() {
+                let rows = self.tree.rows().to_vec();
+                if let Some(pos) = rows.iter().position(|&r| r == sel) {
+                    let (up, down, left, right) = ui.input(|i| {
+                        (
+                            i.key_pressed(Key::ArrowUp),
+                            i.key_pressed(Key::ArrowDown),
+                            i.key_pressed(Key::ArrowLeft),
+                            i.key_pressed(Key::ArrowRight),
+                        )
+                    });
+                    if up && pos > 0 {
+                        self.selected = Some(rows[pos - 1]);
+                    }
+                    if down && pos + 1 < rows.len() {
+                        self.selected = Some(rows[pos + 1]);
+                    }
+                    let node = &self.tree.nodes[sel];
+                    if (left && node.open || right && !node.open) && !node.children.is_empty() {
+                        self.tree.toggle(sel);
+                    }
+                }
+            }
+        }
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.side_tab, SideTab::Details, "Details");
+            ui.selectable_value(&mut self.side_tab, SideTab::Log, "Live log");
+        });
+        ui.separator();
+        match self.side_tab {
+            SideTab::Details => self.details(ui),
+            SideTab::Log => self.live_log(ui),
+        }
+    }
+
+    fn details(&mut self, ui: &mut egui::Ui) {
+        let Some(idx) = self.selected.filter(|&i| i < self.tree.nodes.len()) else {
+            ui.label("Select a topic on the left to see its messages.");
+            return;
+        };
+        let path = self.tree.nodes[idx].path.clone();
+        let has_msg = !self.tree.nodes[idx].history.is_empty();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Use topic in Publish").clicked() {
+                self.cfg.publish_topic = path.clone();
+                self.info = format!("Publish topic set to {path}");
+            }
+            if ui.button("Copy topic").clicked() {
+                ui.ctx().copy_text(path.clone());
+                self.info = "Topic copied to clipboard".into();
+            }
+            if ui.add_enabled(has_msg, egui::Button::new("Copy payload")).clicked() {
+                if let Some(m) = self.tree.nodes[idx].history.back() {
+                    ui.ctx().copy_text(decode_payload(&m.payload));
+                    self.info = "Payload copied to clipboard".into();
+                }
+            }
+            ui.menu_button("Add to dashboard \u{25b8}", |ui| {
+                for k in Kind::ALL.into_iter().filter(|k| k.subscribes() || *k == Kind::Button) {
+                    if ui.button(k.label()).clicked() {
+                        let mut ed = Editor::new_widget(k, self.next_id, self.cfg.current_dashboard);
+                        self.next_id += 1;
+                        ed.cfg.title = path.rsplit('/').next().unwrap_or(&path).to_string();
+                        if k == Kind::Button {
+                            ed.cfg.pub_topic = path.clone();
+                        } else {
+                            ed.cfg.sub_topic = path.clone();
+                        }
+                        self.dui.editor = Some(ed);
+                        self.tab = Tab::Dashboard;
+                        ui.close();
+                    }
+                }
+            });
+            if ui
+                .add_enabled(has_msg && self.link.connected, egui::Button::new("Clear retained\u{2026}"))
+                .on_hover_text("Publish an empty retained message to delete the broker's retained value")
+                .clicked()
+            {
+                self.confirm_clear = Some(path.clone());
+            }
+        });
+        ui.separator();
+
+        let node = &self.tree.nodes[idx];
+        let key = (idx, node.count);
+        if self.detail_cache.as_ref().map(|c| (c.0, c.1)) != Some(key) {
+            let text = node.history.back().map(|m| pretty(&m.payload)).unwrap_or_default();
+            self.detail_cache = Some((idx, node.count, text));
+        }
+        let node = &self.tree.nodes[idx];
+        let pretty_text = &self.detail_cache.as_ref().expect("filled above").2;
+        egui::ScrollArea::vertical().id_salt("details").auto_shrink([false; 2]).show(ui, |ui| {
+            ui.strong("Topic");
+            ui.label(RichText::new(&path).monospace());
+            ui.add_space(8.0);
+            let Some(last) = node.history.back() else {
+                ui.label("No message received on this exact topic yet. It is a branch \u{2013} open it to see the topics below.");
+                return;
+            };
+            ui.strong("Last message");
+            ui.label(format!(
+                "Received: {}\nQoS: {}    Retained: {}    Size: {} bytes\nMessages seen: {}",
+                fmt_datetime(last.ts),
+                last.qos,
+                if last.retain { "yes" } else { "no" },
+                last.size,
+                node.count
+            ));
+            ui.add_space(8.0);
+            ui.strong("Payload");
+            egui::Frame::new()
+                .fill(ui.visuals().extreme_bg_color)
+                .inner_margin(6.0)
+                .corner_radius(4.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(pretty_text).monospace()).wrap());
+                });
+            if last.size > last.payload.len() {
+                ui.label(RichText::new(format!("[cut: only the first {} bytes are kept]", last.payload.len())).weak());
+            }
+            ui.add_space(8.0);
+            ui.strong("History (newest first)");
+            for m in node.history.iter().rev() {
+                ui.add(
+                    egui::Label::new(RichText::new(format!("{}  {}", fmt_time(m.ts), preview(&m.payload, 100))).monospace())
+                        .truncate(),
+                );
+            }
+        });
+    }
+
+    fn live_log(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.log_pause, "Pause");
+            ui.checkbox(&mut self.log_scroll, "Auto-scroll");
+            ui.label("Topic contains");
+            ui.add(TextEdit::singleline(&mut self.log_filter).desired_width((ui.available_width() - 60.0).max(60.0)));
+            if ui.button("Clear").clicked() {
+                self.log.clear();
+            }
+        });
+        let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + ui.spacing().item_spacing.y;
+        egui::ScrollArea::both()
+            .id_salt("live-log")
+            .auto_shrink([false; 2])
+            .stick_to_bottom(self.log_scroll)
+            .show_rows(ui, row_h, self.log.len(), |ui, range| {
+                for line in self.log.range(range) {
+                    ui.add(egui::Label::new(RichText::new(line).monospace()).extend());
+                }
+            });
+    }
+
+    fn publish_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong("Publish");
+            ui.label("Topic");
+            let w = (ui.available_width() - 190.0).max(80.0);
+            if ui.add(TextEdit::singleline(&mut self.cfg.publish_topic).desired_width(w)).changed() {
+                self.dirty = true;
+            }
+            egui::ComboBox::from_id_salt("pub-qos")
+                .width(56.0)
+                .selected_text(format!("QoS {}", self.cfg.publish_qos))
+                .show_ui(ui, |ui| {
+                    for q in 0..=2u8 {
+                        ui.selectable_value(&mut self.cfg.publish_qos, q, format!("QoS {q}"));
+                    }
+                });
+            ui.checkbox(&mut self.cfg.publish_retain, "Retain");
+        });
+        let id = Id::new("pub-payload");
+        let focused = ui.ctx().memory(|m| m.has_focus(id));
+        let ctrl_enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
+        let mut go = ctrl_enter;
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 120.0).max(80.0);
+            ui.add(
+                TextEdit::multiline(&mut self.pub_payload)
+                    .id(id)
+                    .code_editor()
+                    .desired_rows(3)
+                    .desired_width(w)
+                    .hint_text("payload"),
+            );
+            ui.vertical(|ui| {
+                if ui.add(egui::Button::new("Publish\n(Ctrl+Enter)").min_size(vec2(110.0, 44.0))).clicked() {
+                    go = true;
+                }
+                if ui.button("Format JSON").clicked() {
+                    match serde_json::from_str::<serde_json::Value>(&self.pub_payload) {
+                        Ok(v) => self.pub_payload = serde_json::to_string_pretty(&v).unwrap_or_default(),
+                        Err(e) => self.info = format!("Not valid JSON: {e}"),
+                    }
+                }
+            });
+        });
+        ui.add_space(2.0);
+        if go {
+            let topic = self.cfg.publish_topic.trim().to_string();
+            if !valid_topic(&topic) {
+                self.info = "Enter a topic to publish to (no # or + wildcards).".into();
+            } else {
+                let payload = self.pub_payload.clone().into_bytes();
+                self.publish(&topic, &payload, self.cfg.publish_qos, self.cfg.publish_retain);
+            }
+        }
+    }
+
+    fn confirm_clear_dialog(&mut self, ctx: &egui::Context) {
+        let Some(topic) = self.confirm_clear.clone() else { return };
+        let modal = egui::Modal::new(Id::new("confirm-clear-retained")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Clear retained message?");
+            ui.label("The broker will forget the retained value of");
+            ui.label(RichText::new(&topic).monospace().strong());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Clear it").clicked() {
+                    if self.publish(&topic, b"", 0, true) {
+                        self.info = format!("Retained message on {topic} cleared");
+                    }
+                    self.confirm_clear = None;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.confirm_clear = None;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.confirm_clear = None;
+        }
+    }
+
+    fn dashboard(&mut self, ui: &mut egui::Ui) {
+        let mut actions = Vec::new();
+        dashboard::show(
+            ui,
+            &mut self.dui,
+            DashCtx {
+                dashboards: &mut self.cfg.dashboards,
+                current: &mut self.cfg.current_dashboard,
+                states: &mut self.states,
+                next_id: &mut self.next_id,
+                out: &mut actions,
+            },
+        );
+        self.handle_actions(actions);
+    }
+
+    fn handle_actions(&mut self, actions: Vec<DashAction>) {
+        let mut subs = false;
+        for a in actions {
+            match a {
+                DashAction::Publish(mut p) => {
+                    let code = self
+                        .cfg
+                        .dashboards
+                        .iter()
+                        .flat_map(|d| d.widgets.iter())
+                        .find(|w| w.id == p.widget)
+                        .map(|w| w.on_tap.clone())
+                        .unwrap_or_default();
+                    if let (Some(e), false) = (&self.engine, code.trim().is_empty()) {
+                        let mut ev = Event { payload: p.payload.clone(), topic: p.topic.clone(), ..Default::default() };
+                        let res = e.run(p.widget, &code, &mut ev);
+                        let ok = res.is_ok();
+                        let st = self.states.entry(p.widget).or_default();
+                        record(st, "on tap", res);
+                        if let Some(err) = &st.script_error {
+                            self.info = err.clone();
+                        }
+                        if !ok || ev.prevent {
+                            self.flush_script_actions();
+                            continue;
+                        }
+                        p.payload = ev.payload;
+                        p.topic = ev.topic;
+                    }
+                    self.flush_script_actions();
+                    if valid_topic(&p.topic) {
+                        self.publish(&p.topic, p.payload.as_bytes(), p.qos, p.retain);
+                    } else if !p.topic.is_empty() {
+                        self.info = format!("Not sent: \u{201c}{}\u{201d} is not a valid topic", p.topic);
+                    }
+                }
+                DashAction::SubsChanged => subs = true,
+                DashAction::Changed => self.dirty = true,
+                DashAction::Seed(id) => {
+                    if let Some(e) = &self.engine {
+                        e.reset_data(id);
+                    }
+                    self.timers.remove(&id);
+                    self.seed_widget(id);
+                }
+                DashAction::Info(s) => self.info = s,
+            }
+        }
+        if subs {
+            self.sync_subscriptions();
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_network(ctx);
+
+        egui::TopBottomPanel::top("connection").show(ctx, |ui| self.connection_bar(ui));
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
+        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            Tab::Explorer => self.explorer(ui),
+            Tab::Dashboard => self.dashboard(ui),
+        });
+
+        let mut actions = Vec::new();
+        dashboard::editor_window(ctx, &mut self.dui, &mut self.cfg.dashboards, &mut self.states, &mut actions);
+        self.handle_actions(actions);
+        self.confirm_clear_dialog(ctx);
+        self.share_window(ctx);
+        self.load_window(ctx);
+        self.run_timers(ctx);
+
+        let tab_name = if self.tab == Tab::Dashboard { "dashboard" } else { "explorer" };
+        if self.cfg.last_tab != tab_name {
+            self.cfg.last_tab = tab_name.into();
+            self.dirty = true;
+        }
+        if (self.cfg.zoom - ctx.zoom_factor()).abs() > 0.001 {
+            self.dirty = true;
+        }
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing || (self.dirty && now() - self.last_save > 2.0) {
+            self.save(ctx);
+        }
+        if self.dirty {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+    }
+}
+
+/// Hand a message to a widget, through its "on receive" and "on display" scripts.
+fn deliver(engine: Option<&Engine>, w: &WidgetCfg, st: &mut WState, topic: &str, payload: &[u8], ts: f64) {
+    let mut data: Cow<[u8]> = Cow::Borrowed(payload);
+    if let Some(e) = engine.filter(|_| !w.on_receive.trim().is_empty()) {
+        let mut ev = Event {
+            payload: String::from_utf8_lossy(payload).into_owned(),
+            topic: topic.to_string(),
+            ..Default::default()
+        };
+        let res = e.run(w.id, &w.on_receive, &mut ev);
+        let ok = res.is_ok();
+        record(st, "on receive", res);
+        if ok {
+            if ev.prevent {
+                return;
+            }
+            data = Cow::Owned(ev.payload.into_bytes());
+        }
+    }
+    st.on_message(w, topic, &data, ts);
+    if let Some(e) = engine.filter(|_| !w.on_display.trim().is_empty()) {
+        let mut ev = Event {
+            payload: st.value.clone().unwrap_or_default(),
+            topic: topic.to_string(),
+            ..Default::default()
+        };
+        let res = e.run(w.id, &w.on_display, &mut ev);
+        if res.is_ok() {
+            st.disp_text = ev.text;
+            st.disp_color = ev.color.as_deref().and_then(named_color);
+        }
+        record(st, "on display", res);
+    }
+}
+
+/// Remember a script error on the widget (or clear an old one of the same event).
+fn record(st: &mut WState, event: &str, res: Result<(), String>) {
+    match res {
+        Ok(()) => {
+            if st.script_error.as_deref().is_some_and(|e| e.starts_with(event)) {
+                st.script_error = None;
+            }
+        }
+        Err(e) => st.script_error = Some(format!("{event}: {e}")),
+    }
+}
+
+/// A shared dashboard: `{"mqtt_explorer_dashboard":1,"dashboard":{..}}`
+/// or a bare exported dashboard.
+fn parse_shared(payload: &[u8], size: usize) -> Option<Dashboard> {
+    if size > payload.len() {
+        return None; // cut by the size limit
+    }
+    let v: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    let d = match v.get("dashboard") {
+        Some(inner) if v.get("mqtt_explorer_dashboard").is_some() => inner.clone(),
+        _ => v,
+    };
+    if !d.get("widgets").is_some_and(|w| w.is_array()) {
+        return None;
+    }
+    serde_json::from_value(d).ok()
+}
+
+/// "My Dashboard 1" -> "my-dashboard-1"
+fn slug(name: &str) -> String {
+    let s: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    if s.is_empty() {
+        "dashboard".into()
+    } else {
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_format() {
+        let d = Dashboard { name: "Power".into(), ..Default::default() };
+        let doc = serde_json::json!({ "mqtt_explorer_dashboard": 1, "dashboard": d });
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        assert_eq!(parse_shared(&bytes, bytes.len()).unwrap().name, "Power");
+        let bare = serde_json::to_vec(&Dashboard::default()).unwrap();
+        assert!(parse_shared(&bare, bare.len()).is_some());
+        assert!(parse_shared(&bytes, bytes.len() + 1).is_none());
+        assert!(parse_shared(b"{\"x\":1}", 7).is_none());
+        assert_eq!(slug("  My Dashboard #1 "), "my-dashboard-1");
+    }
+}

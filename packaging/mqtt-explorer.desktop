@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MQTT Explorer
+GenericName=MQTT client
+Comment=Browse MQTT topics and build widget dashboards
+Exec=mqtt-explorer
+Icon=mqtt-explorer
+Terminal=false
+Categories=Network;Development;Utility;
+Keywords=mqtt;iot;broker;dashboard;
+StartupWMClass=mqtt-explorer

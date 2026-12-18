@@ -1,0 +1,2369 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Dashboard tab: user-defined widgets arranged on a grid.
+//!
+//! Every widget can listen to a "state" topic (wildcards allowed) and/or
+//! send to a "command" topic, in the spirit of IoT MQTT Panel / MQTT Dash.
+
+use crate::util::*;
+use egui::{
+    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Id, Key, Label, Layout, Painter,
+    Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, UiBuilder,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
+
+// ---------------------------------------------------------------------------
+// Configuration (saved to disk)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Button,
+    Switch,
+    Slider,
+    Text,
+    Gauge,
+    Thermometer,
+    Meter,
+    Digital,
+    BarMeter,
+    Progress,
+    Led,
+    TextInput,
+    Combo,
+    Radio,
+    Color,
+    Chart,
+    Log,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 17] = [
+        Kind::Button,
+        Kind::Switch,
+        Kind::Slider,
+        Kind::Text,
+        Kind::Gauge,
+        Kind::Thermometer,
+        Kind::Meter,
+        Kind::Digital,
+        Kind::BarMeter,
+        Kind::Progress,
+        Kind::Led,
+        Kind::TextInput,
+        Kind::Combo,
+        Kind::Radio,
+        Kind::Color,
+        Kind::Chart,
+        Kind::Log,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Button => "Push button",
+            Kind::Switch => "Switch",
+            Kind::Slider => "Slider (scale)",
+            Kind::Text => "Text / value",
+            Kind::Gauge => "Gauge",
+            Kind::Thermometer => "Thermometer",
+            Kind::Meter => "Analog meter (V/A)",
+            Kind::Digital => "Digital readout (LCD)",
+            Kind::BarMeter => "LED bar meter",
+            Kind::Progress => "Progress bar",
+            Kind::Led => "LED indicator",
+            Kind::TextInput => "Text input",
+            Kind::Combo => "Combo box",
+            Kind::Radio => "Multi-choice buttons",
+            Kind::Color => "Color picker",
+            Kind::Chart => "Line chart",
+            Kind::Log => "Message log",
+        }
+    }
+
+    pub fn publishes(self) -> bool {
+        matches!(
+            self,
+            Kind::Button | Kind::Switch | Kind::Slider | Kind::TextInput | Kind::Combo | Kind::Radio | Kind::Color
+        )
+    }
+
+    pub fn subscribes(self) -> bool {
+        !matches!(self, Kind::Button | Kind::TextInput)
+    }
+
+    fn default_size(self) -> (u32, u32) {
+        match self {
+            Kind::Chart | Kind::Log => (2, 2),
+            Kind::Gauge | Kind::Thermometer | Kind::Meter => (1, 2),
+            Kind::Radio | Kind::TextInput => (2, 1),
+            _ => (1, 1),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorFormat {
+    #[default]
+    Hex,
+    Rgb,
+    Json,
+}
+
+impl ColorFormat {
+    fn format(self, c: [u8; 3]) -> String {
+        match self {
+            ColorFormat::Hex => format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]),
+            ColorFormat::Rgb => format!("{},{},{}", c[0], c[1], c[2]),
+            ColorFormat::Json => format!(r#"{{"r":{},"g":{},"b":{}}}"#, c[0], c[1], c[2]),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct WidgetCfg {
+    pub id: u64,
+    pub kind: Kind,
+    pub title: String,
+    pub col: u32,
+    pub row: u32,
+    pub w: u32,
+    pub h: u32,
+    /// Topic (filter) the widget listens to.
+    pub sub_topic: String,
+    /// Topic the widget sends to; empty = same as `sub_topic`.
+    pub pub_topic: String,
+    pub qos: u8,
+    pub retain: bool,
+    /// Pick a value out of JSON payloads, e.g. `sensor.temp`.
+    pub json_path: String,
+    /// Button caption.
+    pub label: String,
+    pub on_payload: String,
+    pub off_payload: String,
+    /// Button: send `on_payload` when pressed and `off_payload` when released.
+    pub momentary: bool,
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+    pub vertical: bool,
+    /// Slider: send while dragging, not just on release.
+    pub continuous: bool,
+    /// Digits after the decimal point; -1 = as received.
+    pub decimals: i32,
+    /// Display template, `{value}` is replaced.
+    pub format: String,
+    /// Lines `received=shown`.
+    pub mapping: String,
+    pub font_size: f32,
+    /// Payload template for sent values, `{value}` is replaced.
+    pub pub_template: String,
+    /// Combo / multi-choice entries, lines `label=payload`.
+    pub options: String,
+    pub color_format: ColorFormat,
+    /// Points (chart) or lines (log) kept.
+    pub history: u32,
+    /// Gauge / thermometer: numbered scale divisions (0 = no tick marks).
+    pub ticks: u32,
+    /// Small tick marks between two numbered ones.
+    pub minor_ticks: u32,
+    /// Color the value from blue (low) to red (high) instead of one color.
+    pub gradient: bool,
+    /// Measuring widgets: unit shown after the value (V, A, W ...).
+    pub unit: String,
+    /// Scale to mV / kW etc. so the number stays readable.
+    pub si_prefix: bool,
+    /// Colored ranges, lines `from..to=color` (either end may be empty).
+    pub zones: String,
+    /// LED bar meter: number of segments.
+    pub segments: u32,
+    /// LED bar meter: keep the highest recent value marked for 3 s.
+    pub peak_hold: bool,
+    /// Digital readout: show min / max since the program started.
+    pub show_minmax: bool,
+    /// JavaScript run for every incoming message (see script.rs).
+    pub on_receive: String,
+    /// JavaScript run after a value arrived, to change how it is shown.
+    pub on_display: String,
+    /// JavaScript run before the widget publishes.
+    pub on_tap: String,
+    /// JavaScript run every `timer_secs` seconds.
+    pub on_timer: String,
+    pub timer_secs: f64,
+    pub color: [u8; 3],
+}
+
+impl Default for WidgetCfg {
+    fn default() -> Self {
+        WidgetCfg {
+            id: 0,
+            kind: Kind::Button,
+            title: String::new(),
+            col: 0,
+            row: 0,
+            w: 1,
+            h: 1,
+            sub_topic: String::new(),
+            pub_topic: String::new(),
+            qos: 0,
+            retain: false,
+            json_path: String::new(),
+            label: "Press".into(),
+            on_payload: "ON".into(),
+            off_payload: "OFF".into(),
+            momentary: false,
+            min: 0.0,
+            max: 100.0,
+            step: 1.0,
+            vertical: false,
+            continuous: false,
+            decimals: -1,
+            format: "{value}".into(),
+            mapping: String::new(),
+            font_size: 26.0,
+            pub_template: "{value}".into(),
+            options: "Off=off\nOn=on".into(),
+            color_format: ColorFormat::Hex,
+            history: 100,
+            ticks: 5,
+            minor_ticks: 4,
+            gradient: false,
+            unit: String::new(),
+            si_prefix: false,
+            zones: String::new(),
+            segments: 20,
+            peak_hold: true,
+            show_minmax: false,
+            on_receive: String::new(),
+            on_display: String::new(),
+            on_tap: String::new(),
+            on_timer: String::new(),
+            timer_secs: 10.0,
+            color: [0x25, 0x8c, 0xd9],
+        }
+    }
+}
+
+impl WidgetCfg {
+    pub fn new(kind: Kind, id: u64) -> Self {
+        let (w, h) = kind.default_size();
+        let mut c = WidgetCfg { id, kind, w, h, title: kind.label().into(), ..Default::default() };
+        match kind {
+            Kind::Chart => {
+                c.min = 0.0;
+                c.max = 0.0; // auto scale
+            }
+            Kind::Log => c.history = 50,
+            Kind::Led => c.color = [0x2e, 0xc2, 0x4a],
+            Kind::Meter => {
+                c.title = "Voltage".into();
+                c.unit = "V".into();
+                c.min = 0.0;
+                c.max = 15.0;
+                c.ticks = 3;
+                c.minor_ticks = 4;
+            }
+            Kind::Digital => {
+                c.title = "Voltage".into();
+                c.unit = "V".into();
+                c.decimals = 2;
+                c.show_minmax = true;
+                c.color = [0x4c, 0xff, 0x7a];
+            }
+            Kind::BarMeter => {
+                c.title = "Current".into();
+                c.unit = "A".into();
+                c.min = 0.0;
+                c.max = 10.0;
+                c.decimals = 2;
+            }
+            Kind::Thermometer => {
+                c.title = "Temperature".into();
+                c.min = -10.0;
+                c.max = 40.0;
+                c.decimals = 1;
+                c.format = "{value} \u{b0}C".into();
+                c.gradient = true;
+                c.color = [0xe0, 0x3b, 0x2f];
+            }
+            _ => {}
+        }
+        c
+    }
+
+    pub fn has_scripts(&self) -> bool {
+        [&self.on_receive, &self.on_display, &self.on_tap, &self.on_timer]
+            .iter()
+            .any(|s| !s.trim().is_empty())
+    }
+
+    pub fn publish_topic(&self) -> &str {
+        if self.pub_topic.trim().is_empty() {
+            self.sub_topic.trim()
+        } else {
+            self.pub_topic.trim()
+        }
+    }
+
+    fn range(&self) -> (f64, f64) {
+        if self.max > self.min {
+            (self.min, self.max)
+        } else if self.max < self.min {
+            (self.max, self.min)
+        } else {
+            (self.min, self.min + 1.0)
+        }
+    }
+
+    fn accent(&self) -> Color32 {
+        Color32::from_rgb(self.color[0], self.color[1], self.color[2])
+    }
+
+    /// Received value -> text on screen (mapping, decimals, template).
+    pub fn present(&self, val: &str) -> String {
+        let v = val.trim();
+        for (raw, shown) in parse_pairs(&self.mapping) {
+            if raw == v {
+                return shown;
+            }
+        }
+        let shown = match parse_number(v) {
+            Some(n) if self.decimals >= 0 => fmt_num(n, self.decimals),
+            _ => v.to_string(),
+        };
+        if self.format.is_empty() {
+            shown
+        } else {
+            self.format.replace("{value}", &shown)
+        }
+    }
+
+    /// Is a value the "on" or "off" state?
+    fn state_of(&self, val: &str) -> Option<bool> {
+        let v = val.trim();
+        if v == self.on_payload.trim() {
+            return Some(true);
+        }
+        if v == self.off_payload.trim() {
+            return Some(false);
+        }
+        match v.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" | "open" => Some(true),
+            "off" | "false" | "0" | "no" | "closed" => Some(false),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Dashboard {
+    pub name: String,
+    pub columns: u32,
+    pub row_height: f32,
+    pub widgets: Vec<WidgetCfg>,
+    /// Topic this dashboard was shared to or loaded from.
+    pub source_topic: String,
+    /// Replace this dashboard whenever a new version arrives on `source_topic`.
+    pub follow: bool,
+}
+
+impl Default for Dashboard {
+    fn default() -> Self {
+        Dashboard {
+            name: "Dashboard".into(),
+            columns: 4,
+            row_height: 110.0,
+            widgets: Vec::new(),
+            source_topic: String::new(),
+            follow: false,
+        }
+    }
+}
+
+impl Dashboard {
+    /// First place where a `w`×`h` widget fits.
+    fn free_slot(&self, w: u32, h: u32, skip: u64) -> (u32, u32) {
+        let cols = self.columns.max(1);
+        let w = w.min(cols);
+        for row in 0.. {
+            for col in 0..=(cols - w) {
+                if !self.collides(col, row, w, h, skip) {
+                    return (col, row);
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    fn collides(&self, col: u32, row: u32, w: u32, h: u32, skip: u64) -> bool {
+        self.widgets.iter().any(|o| {
+            o.id != skip && col < o.col + o.w && o.col < col + w && row < o.row + o.h && o.row < row + h
+        })
+    }
+}
+
+/// Example widgets on `demo/...` topics.
+pub fn sample_widgets(next_id: &mut u64) -> Vec<WidgetCfg> {
+    let mut out = Vec::new();
+    let mut add = |kind: Kind, title: &str, topic: &str, pos: (u32, u32, u32, u32), f: &dyn Fn(&mut WidgetCfg)| {
+        let mut c = WidgetCfg::new(kind, *next_id);
+        *next_id += 1;
+        c.title = title.into();
+        c.sub_topic = topic.into();
+        (c.col, c.row, c.w, c.h) = pos;
+        f(&mut c);
+        out.push(c);
+    };
+    add(Kind::Switch, "Light", "demo/light", (0, 0, 1, 1), &|c| c.retain = true);
+    add(Kind::Led, "Light state", "demo/light", (1, 0, 1, 1), &|_| {});
+    add(Kind::Button, "Doorbell", "demo/doorbell", (2, 0, 1, 1), &|c| c.label = "Ring".into());
+    add(Kind::Text, "Temperature", "demo/temperature", (3, 0, 1, 1), &|c| {
+        c.format = "{value} \u{b0}C".into();
+        c.decimals = 1;
+    });
+    add(Kind::Gauge, "Temperature", "demo/temperature", (0, 1, 1, 2), &|c| {
+        c.min = -10.0;
+        c.max = 40.0;
+        c.format = "{value} \u{b0}C".into();
+        c.gradient = true;
+    });
+    add(Kind::Chart, "Temperature history", "demo/temperature", (1, 1, 2, 2), &|c| {
+        c.color = [0xe6, 0x7e, 0x22];
+    });
+    add(Kind::Slider, "Dimmer", "demo/dimmer", (3, 1, 1, 1), &|c| {
+        c.retain = true;
+        c.format = "{value} %".into();
+    });
+    add(Kind::Progress, "Dimmer level", "demo/dimmer", (3, 2, 1, 1), &|c| c.format = "{value} %".into());
+    add(Kind::Radio, "Mode", "demo/mode", (0, 3, 2, 1), &|c| {
+        c.options = "Off=off\nHeat=heat\nCool=cool\nAuto=auto".into();
+        c.retain = true;
+    });
+    add(Kind::Combo, "Fan speed", "demo/fan", (2, 3, 1, 1), &|c| {
+        c.options = "Low=1\nMedium=2\nHigh=3".into();
+        c.retain = true;
+    });
+    add(Kind::Color, "LED strip", "demo/rgb", (3, 3, 1, 1), &|c| c.retain = true);
+    add(Kind::TextInput, "Send a message", "demo/message", (0, 4, 2, 1), &|c| c.pub_topic = "demo/message".into());
+    add(Kind::Log, "All demo traffic", "demo/#", (2, 4, 2, 2), &|_| {});
+    add(Kind::Text, "Last message", "demo/message", (0, 5, 2, 1), &|c| c.font_size = 18.0);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Runtime state (not saved)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct WState {
+    pub value: Option<String>,
+    pub last_ts: f64,
+    slider: f64,
+    slider_init: bool,
+    slider_active: bool,
+    switch_on: Option<bool>,
+    input: String,
+    series: VecDeque<(f64, f64)>,
+    log: VecDeque<String>,
+    color: [u8; 3],
+    color_pending: bool,
+    color_last: f64,
+    pressed: bool,
+    vmin: Option<f64>,
+    vmax: Option<f64>,
+    peak: f64,
+    peak_ts: f64,
+    /// Set by an "on display" script.
+    pub disp_text: Option<String>,
+    pub disp_color: Option<Color32>,
+    pub script_error: Option<String>,
+}
+
+impl WState {
+    pub fn on_message(&mut self, cfg: &WidgetCfg, topic: &str, payload: &[u8], ts: f64) {
+        let raw = String::from_utf8_lossy(payload);
+        let val = if cfg.json_path.trim().is_empty() {
+            raw.trim().to_string()
+        } else {
+            match json_extract(&raw, &cfg.json_path) {
+                Some(v) => v,
+                None if cfg.kind == Kind::Log => raw.trim().to_string(),
+                None => return, // not the value we are looking for
+            }
+        };
+        let keep = cfg.history.clamp(2, 10_000) as usize;
+        match cfg.kind {
+            Kind::Log => {
+                let wild = cfg.sub_topic.contains(['#', '+']);
+                let shown = if cfg.json_path.trim().is_empty() { preview(payload, 300) } else { val.clone() };
+                let line = if wild {
+                    format!("{}  {}  {}", fmt_hms(ts), topic, shown)
+                } else {
+                    format!("{}  {}", fmt_hms(ts), shown)
+                };
+                self.log.push_back(line);
+                while self.log.len() > keep {
+                    self.log.pop_front();
+                }
+            }
+            Kind::Chart => {
+                if let Some(n) = parse_number(&val) {
+                    self.series.push_back((ts, n));
+                    while self.series.len() > keep {
+                        self.series.pop_front();
+                    }
+                }
+            }
+            Kind::Switch => self.switch_on = cfg.state_of(&val).or(self.switch_on),
+            Kind::Meter | Kind::Digital | Kind::BarMeter => {
+                if let Some(v) = parse_number(&val) {
+                    self.vmin = Some(self.vmin.map_or(v, |m| m.min(v)));
+                    self.vmax = Some(self.vmax.map_or(v, |m| m.max(v)));
+                    if v >= self.peak || ts - self.peak_ts > 3.0 {
+                        self.peak = v;
+                        self.peak_ts = ts;
+                    }
+                }
+            }
+            Kind::Slider => {
+                if !self.slider_active {
+                    if let Some(n) = parse_number(&val) {
+                        self.slider = n;
+                        self.slider_init = true;
+                    }
+                }
+            }
+            Kind::Color => {
+                if let Some(c) = parse_color(&val) {
+                    if !self.color_pending {
+                        self.color = c;
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.value = Some(val);
+        self.last_ts = ts;
+    }
+}
+
+pub struct Publish {
+    /// Widget that sends (its "on tap" script runs first).
+    pub widget: u64,
+    pub topic: String,
+    pub payload: String,
+    pub qos: u8,
+    pub retain: bool,
+}
+
+pub enum DashAction {
+    Publish(Publish),
+    /// Widget topics changed: update the broker subscriptions.
+    SubsChanged,
+    /// Configuration changed: save it.
+    Changed,
+    /// Fill a new/edited widget from messages already received.
+    Seed(u64),
+    Info(String),
+}
+
+fn send_raw(cfg: &WidgetCfg, payload: &str, out: &mut Vec<DashAction>) {
+    let topic = cfg.publish_topic();
+    if !valid_topic(topic) && cfg.on_tap.trim().is_empty() {
+        out.push(DashAction::Info(format!("\u{201c}{}\u{201d} has no valid topic to send to", cfg.title)));
+        return;
+    }
+    out.push(DashAction::Publish(Publish {
+        widget: cfg.id,
+        topic: topic.to_string(),
+        payload: payload.to_string(),
+        qos: cfg.qos,
+        retain: cfg.retain,
+    }));
+}
+
+fn send_value(cfg: &WidgetCfg, value: &str, out: &mut Vec<DashAction>) {
+    let payload = if cfg.pub_template.trim().is_empty() {
+        value.to_string()
+    } else {
+        cfg.pub_template.replace("{value}", value)
+    };
+    send_raw(cfg, &payload, out);
+}
+
+// ---------------------------------------------------------------------------
+// UI
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct DashUi {
+    pub edit_mode: bool,
+    drag: Option<DragOp>,
+    pub editor: Option<Editor>,
+    import_open: bool,
+    import_text: String,
+    import_error: String,
+    rename: Option<String>,
+    confirm_delete: bool,
+    /// Toolbar asked for the share / load windows (handled by the app).
+    pub share_request: bool,
+    pub load_request: bool,
+}
+
+struct DragOp {
+    id: u64,
+    resize: bool,
+    grab: egui::Vec2,
+}
+
+pub struct Editor {
+    pub cfg: WidgetCfg,
+    pub is_new: bool,
+    pub dash: usize,
+    script_tab: ScriptTab,
+}
+
+#[derive(PartialEq, Clone, Copy, Default)]
+enum ScriptTab {
+    #[default]
+    Receive,
+    Display,
+    Tap,
+    Timer,
+}
+
+impl Editor {
+    pub fn new_widget(kind: Kind, id: u64, dash: usize) -> Self {
+        Editor { cfg: WidgetCfg::new(kind, id), is_new: true, dash, script_tab: ScriptTab::default() }
+    }
+}
+
+pub struct DashCtx<'a> {
+    pub dashboards: &'a mut Vec<Dashboard>,
+    pub current: &'a mut usize,
+    pub states: &'a mut HashMap<u64, WState>,
+    pub next_id: &'a mut u64,
+    pub out: &'a mut Vec<DashAction>,
+}
+
+pub fn show(ui: &mut egui::Ui, dui: &mut DashUi, cx: DashCtx<'_>) {
+    let DashCtx { dashboards, current, states, next_id, out } = cx;
+    if dashboards.is_empty() {
+        dashboards.push(Dashboard::default());
+    }
+    *current = (*current).min(dashboards.len() - 1);
+
+    toolbar(ui, dui, dashboards, current, next_id, out);
+    ui.separator();
+
+    let dash = &mut dashboards[*current];
+    if dash.widgets.is_empty() {
+        ui.vertical_centered(|ui| {
+            ui.add_space(40.0);
+            ui.heading("This dashboard is empty");
+            ui.add_space(8.0);
+            ui.label("Switch on \u{201c}Edit layout\u{201d} and use \u{201c}Add widget\u{201d}, or start from a set of examples.");
+            ui.label("Tip: in the Explorer tab, a selected topic can be sent to the dashboard with \u{201c}Add to dashboard\u{201d}.");
+            ui.add_space(12.0);
+            if ui.button("Add example widgets (demo/\u{2026} topics)").clicked() {
+                dash.widgets = sample_widgets(next_id);
+                out.push(DashAction::SubsChanged);
+                out.push(DashAction::Changed);
+                for w in &dash.widgets {
+                    out.push(DashAction::Seed(w.id));
+                }
+            }
+        });
+        return;
+    }
+    grid(ui, dui, dash, *current, states, next_id, out);
+}
+
+fn toolbar(
+    ui: &mut egui::Ui,
+    dui: &mut DashUi,
+    dashboards: &mut Vec<Dashboard>,
+    current: &mut usize,
+    next_id: &mut u64,
+    out: &mut Vec<DashAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if let Some(name) = &mut dui.rename {
+            let r = ui.add(TextEdit::singleline(name).desired_width(160.0));
+            r.request_focus();
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if enter || ui.button("OK").clicked() {
+                if !name.trim().is_empty() {
+                    dashboards[*current].name = name.trim().to_string();
+                    out.push(DashAction::Changed);
+                }
+                dui.rename = None;
+            } else if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                dui.rename = None;
+            }
+        } else {
+            egui::ComboBox::from_id_salt("dash-select")
+                .selected_text(RichText::new(&dashboards[*current].name).strong())
+                .width(160.0)
+                .show_ui(ui, |ui| {
+                    for (i, d) in dashboards.iter().enumerate() {
+                        if ui.selectable_label(i == *current, &d.name).clicked() && i != *current {
+                            *current = i;
+                            dui.drag = None;
+                            out.push(DashAction::Changed);
+                        }
+                    }
+                });
+            if ui.button("New").on_hover_text("Add a dashboard").clicked() {
+                dashboards.push(Dashboard { name: format!("Dashboard {}", dashboards.len() + 1), ..Default::default() });
+                *current = dashboards.len() - 1;
+                out.push(DashAction::Changed);
+            }
+            if ui.button("Rename").clicked() {
+                dui.rename = Some(dashboards[*current].name.clone());
+            }
+            if ui.add_enabled(dashboards.len() > 1, egui::Button::new("Delete")).clicked() {
+                dui.confirm_delete = true;
+            }
+        }
+        ui.separator();
+        let label = if dui.edit_mode { "\u{2714} Done editing" } else { "\u{270f} Edit layout" };
+        if ui.selectable_label(dui.edit_mode, label).clicked() {
+            dui.edit_mode = !dui.edit_mode;
+            dui.drag = None;
+        }
+        if dui.edit_mode {
+            ui.menu_button("\u{2795} Add widget", |ui| {
+                for k in Kind::ALL {
+                    if ui.button(k.label()).clicked() {
+                        dui.editor = Some(Editor::new_widget(k, *next_id, *current));
+                        *next_id += 1;
+                        ui.close();
+                    }
+                }
+            });
+            let d = &mut dashboards[*current];
+            ui.label("Columns");
+            if ui.add(egui::DragValue::new(&mut d.columns).range(1..=16)).changed() {
+                out.push(DashAction::Changed);
+            }
+            ui.label("Row height");
+            if ui.add(egui::DragValue::new(&mut d.row_height).range(50.0..=600.0).speed(2.0).suffix(" px")).changed() {
+                out.push(DashAction::Changed);
+            }
+        }
+        ui.separator();
+        if ui.button("Export").on_hover_text("Copy this dashboard as JSON to the clipboard").clicked() {
+            if let Ok(json) = serde_json::to_string_pretty(&dashboards[*current]) {
+                ui.ctx().copy_text(json);
+                out.push(DashAction::Info("Dashboard copied to the clipboard as JSON".into()));
+            }
+        }
+        if ui.button("Import\u{2026}").on_hover_text("Paste a dashboard exported as JSON").clicked() {
+            dui.import_open = true;
+            dui.import_error.clear();
+        }
+        ui.separator();
+        if ui.button("Share via MQTT\u{2026}").on_hover_text("Publish this dashboard to a topic so other terminals can load it").clicked() {
+            dui.share_request = true;
+        }
+        if ui.button("Load from MQTT\u{2026}").on_hover_text("Load a dashboard another terminal published").clicked() {
+            dui.load_request = true;
+        }
+        let d = &dashboards[*current];
+        if d.follow && !d.source_topic.is_empty() {
+            ui.label(RichText::new(format!("\u{21bb} follows {}", d.source_topic)).weak().size(11.0))
+                .on_hover_text("Updated automatically when a new version is published on this topic");
+        }
+    });
+
+    if dui.confirm_delete {
+        let name = dashboards[*current].name.clone();
+        let modal = egui::Modal::new(Id::new("confirm-delete-dash")).show(ui.ctx(), |ui| {
+            ui.set_width(320.0);
+            ui.heading("Delete dashboard?");
+            ui.label(format!("\u{201c}{name}\u{201d} and all its widgets will be removed."));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    if dashboards.len() > 1 {
+                        dashboards.remove(*current);
+                        *current = current.saturating_sub(1);
+                        out.push(DashAction::SubsChanged);
+                        out.push(DashAction::Changed);
+                    }
+                    dui.confirm_delete = false;
+                }
+                if ui.button("Cancel").clicked() {
+                    dui.confirm_delete = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            dui.confirm_delete = false;
+        }
+    }
+
+    if dui.import_open {
+        let mut open = true;
+        egui::Window::new("Import dashboard")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(480.0)
+            .show(ui.ctx(), |ui| {
+                ui.label("Paste the JSON of an exported dashboard:");
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut dui.import_text)
+                            .code_editor()
+                            .desired_rows(12)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                if !dui.import_error.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, &dui.import_error);
+                }
+                if ui.button("Import as new dashboard").clicked() {
+                    match serde_json::from_str::<Dashboard>(&dui.import_text) {
+                        Ok(mut d) => {
+                            for w in &mut d.widgets {
+                                w.id = *next_id;
+                                *next_id += 1;
+                            }
+                            dashboards.push(d);
+                            *current = dashboards.len() - 1;
+                            out.push(DashAction::SubsChanged);
+                            out.push(DashAction::Changed);
+                            for w in &dashboards[*current].widgets {
+                                out.push(DashAction::Seed(w.id));
+                            }
+                            dui.import_open = false;
+                            dui.import_text.clear();
+                        }
+                        Err(e) => dui.import_error = format!("Not a dashboard: {e}"),
+                    }
+                }
+            });
+        if !open {
+            dui.import_open = false;
+        }
+    }
+}
+
+const GAP: f32 = 8.0;
+
+#[allow(clippy::too_many_arguments)]
+fn grid(
+    ui: &mut egui::Ui,
+    dui: &mut DashUi,
+    dash: &mut Dashboard,
+    dash_index: usize,
+    states: &mut HashMap<u64, WState>,
+    next_id: &mut u64,
+    out: &mut Vec<DashAction>,
+) {
+    let now = now();
+    let cols = dash.columns.max(1);
+    let rh = dash.row_height.max(40.0);
+    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+        let width = ui.available_width();
+        let cell_w = ((width - GAP * (cols - 1) as f32) / cols as f32).max(40.0);
+        let mut rows = dash.widgets.iter().map(|w| w.row + w.h).max().unwrap_or(1);
+        if dui.edit_mode {
+            rows += 2;
+        }
+        let total = vec2(width, rows as f32 * (rh + GAP));
+        let (area, _) = ui.allocate_exact_size(total, Sense::hover());
+        let origin = area.min;
+        let cell = move |col: u32, row: u32, w: u32, h: u32| {
+            Rect::from_min_size(
+                origin + vec2(col as f32 * (cell_w + GAP), row as f32 * (rh + GAP)),
+                vec2(w as f32 * cell_w + (w - 1) as f32 * GAP, h as f32 * rh + (h - 1) as f32 * GAP),
+            )
+        };
+        // Widgets that no longer fit after the column count was lowered.
+        let fit = |w: &WidgetCfg| {
+            let ww = w.w.clamp(1, cols);
+            (w.col.min(cols - ww), w.row, ww, w.h.max(1))
+        };
+
+        if dui.edit_mode {
+            let stroke = Stroke::new(1.0_f32, ui.visuals().weak_text_color().gamma_multiply(0.35));
+            for r in 0..rows {
+                for c in 0..cols {
+                    ui.painter().rect_stroke(cell(c, r, 1, 1), CornerRadius::same(6), stroke, StrokeKind::Inside);
+                }
+            }
+        }
+
+        let mut edit_req = None;
+        let mut dup_req = None;
+        let mut del_req = None;
+        for w in &dash.widgets {
+            let (c, r, ww, hh) = fit(w);
+            let rect = cell(c, r, ww, hh);
+            let dragging_this = dui.drag.as_ref().is_some_and(|d| d.id == w.id);
+            card(ui, rect, dragging_this);
+            let st = states.entry(w.id).or_default();
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("widget", w.id))
+                    .max_rect(rect.shrink(8.0))
+                    .layout(Layout::top_down(Align::Center)),
+            );
+            child.set_clip_rect(rect.shrink(2.0).intersect(ui.clip_rect()));
+            if dui.edit_mode {
+                child.disable();
+            }
+            body(&mut child, w, st, out, now);
+
+            if dui.edit_mode {
+                let resp = ui.interact(rect, Id::new(("wmove", w.id)), Sense::click_and_drag());
+                if resp.hovered() {
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(8),
+                        Stroke::new(2.0_f32, ui.visuals().selection.stroke.color),
+                        StrokeKind::Inside,
+                    );
+                }
+                let resp = resp.on_hover_cursor(egui::CursorIcon::Grab);
+                if resp.drag_started() {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        dui.drag = Some(DragOp { id: w.id, resize: false, grab: p - rect.min });
+                    }
+                }
+                if resp.double_clicked() {
+                    edit_req = Some(w.id);
+                }
+                // Small tool buttons in the top-right corner.
+                let bs = 22.0;
+                let mut x = rect.right() - 4.0 - bs;
+                for (txt, tip, kind) in [("\u{1f5d1}", "Delete", 2), ("\u{29c9}", "Duplicate", 1), ("\u{270f}", "Edit", 0)] {
+                    let r = Rect::from_min_size(pos2(x, rect.top() + 4.0), vec2(bs, bs));
+                    if ui.put(r, egui::Button::new(txt).small()).on_hover_text(tip).clicked() {
+                        match kind {
+                            0 => edit_req = Some(w.id),
+                            1 => dup_req = Some(w.id),
+                            _ => del_req = Some(w.id),
+                        }
+                    }
+                    x -= bs + 3.0;
+                }
+                // Resize handle.
+                let hr = Rect::from_min_size(rect.max - vec2(18.0, 18.0), vec2(18.0, 18.0));
+                let h = ui
+                    .interact(hr, Id::new(("wsize", w.id)), Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+                let col = if h.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+                for k in 0..3 {
+                    let o = 4.0 + 4.0 * k as f32;
+                    ui.painter().line_segment(
+                        [pos2(hr.right() - 3.0, hr.bottom() - o), pos2(hr.right() - o, hr.bottom() - 3.0)],
+                        Stroke::new(1.5_f32, col),
+                    );
+                }
+                if h.drag_started() {
+                    dui.drag = Some(DragOp { id: w.id, resize: true, grab: egui::Vec2::ZERO });
+                }
+            }
+        }
+
+        // Moving / resizing in progress.
+        if let Some(op) = &dui.drag {
+            let released = !ui.input(|i| i.pointer.primary_down());
+            let pointer = ui.ctx().pointer_interact_pos();
+            if let (Some(p), Some(w)) = (pointer, dash.widgets.iter().find(|w| w.id == op.id)) {
+                let (c, r, ww, hh) = fit(w);
+                let target = if op.resize {
+                    let start = cell(c, r, 1, 1).min;
+                    let nw = (((p.x - start.x + GAP) / (cell_w + GAP)).ceil() as i64).clamp(1, (cols - c) as i64) as u32;
+                    let nh = (((p.y - start.y + GAP) / (rh + GAP)).ceil() as i64).clamp(1, 24) as u32;
+                    (c, r, nw, nh)
+                } else {
+                    let tl = p - op.grab - origin;
+                    let nc = ((tl.x / (cell_w + GAP)).round() as i64).clamp(0, (cols - ww) as i64) as u32;
+                    let nr = ((tl.y / (rh + GAP)).round() as i64).max(0) as u32;
+                    (nc, nr, ww, hh)
+                };
+                let ok = !dash.collides(target.0, target.1, target.2, target.3, w.id);
+                let ghost = cell(target.0, target.1, target.2, target.3);
+                let color = if ok { ui.visuals().selection.stroke.color } else { ui.visuals().error_fg_color };
+                ui.painter().rect_filled(ghost, CornerRadius::same(8), color.gamma_multiply(0.15));
+                ui.painter().rect_stroke(ghost, CornerRadius::same(8), Stroke::new(2.0_f32, color), StrokeKind::Inside);
+                if released {
+                    if ok && target != (w.col, w.row, w.w, w.h) {
+                        let id = w.id;
+                        if let Some(w) = dash.widgets.iter_mut().find(|w| w.id == id) {
+                            (w.col, w.row, w.w, w.h) = target;
+                        }
+                        out.push(DashAction::Changed);
+                    }
+                    dui.drag = None;
+                }
+            } else {
+                dui.drag = None;
+            }
+        }
+
+        if let Some(id) = edit_req {
+            if let Some(w) = dash.widgets.iter().find(|w| w.id == id) {
+                dui.editor = Some(Editor { cfg: w.clone(), is_new: false, dash: dash_index, script_tab: ScriptTab::default() });
+            }
+        }
+        if let Some(id) = dup_req {
+            if let Some(w) = dash.widgets.iter().find(|w| w.id == id) {
+                let mut copy = w.clone();
+                copy.id = *next_id;
+                *next_id += 1;
+                (copy.col, copy.row) = dash.free_slot(copy.w, copy.h, copy.id);
+                let new_id = copy.id;
+                dash.widgets.push(copy);
+                out.push(DashAction::Seed(new_id));
+                out.push(DashAction::Changed);
+            }
+        }
+        if let Some(id) = del_req {
+            dash.widgets.retain(|w| w.id != id);
+            states.remove(&id);
+            out.push(DashAction::SubsChanged);
+            out.push(DashAction::Changed);
+        }
+    });
+}
+
+fn card(ui: &egui::Ui, rect: Rect, highlight: bool) {
+    let v = ui.visuals();
+    let fill = if v.dark_mode { v.faint_bg_color.gamma_multiply(1.6) } else { v.extreme_bg_color };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    let stroke = if highlight {
+        Stroke::new(1.0_f32, v.selection.stroke.color)
+    } else {
+        v.widgets.noninteractive.bg_stroke
+    };
+    ui.painter().rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// Add space so content of height `h` ends up vertically centered.
+fn center_v(ui: &mut egui::Ui, h: f32) {
+    let space = (ui.available_height() - h) / 2.0;
+    if space > 0.0 {
+        ui.add_space(space);
+    }
+}
+
+/// The inside of a widget card.
+fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashAction>, now: f64) {
+    let accent = st.disp_color.unwrap_or_else(|| cfg.accent());
+    if !cfg.title.is_empty() {
+        ui.add(Label::new(RichText::new(&cfg.title).size(13.0).color(ui.visuals().weak_text_color())).truncate());
+    }
+    if let Some(err) = &st.script_error {
+        ui.add(Label::new(RichText::new("\u{26a0} script error").size(11.0).color(ui.visuals().error_fg_color)))
+            .on_hover_text(err);
+    }
+    ui.visuals_mut().selection.bg_fill = accent;
+
+    match cfg.kind {
+        Kind::Button => {
+            let caption = if cfg.label.is_empty() { "Press" } else { cfg.label.as_str() };
+            let fill = if st.pressed { accent.gamma_multiply(0.6) } else { accent };
+            let size = ui.available_size().max(vec2(40.0, 24.0));
+            let btn = egui::Button::new(RichText::new(caption).size(18.0).color(Color32::WHITE))
+                .fill(fill)
+                .corner_radius(CornerRadius::same(8));
+            let resp = ui.add_sized(size, btn);
+            if cfg.momentary {
+                let down = resp.is_pointer_button_down_on();
+                if down != st.pressed {
+                    st.pressed = down;
+                    send_raw(cfg, if down { &cfg.on_payload } else { &cfg.off_payload }, out);
+                }
+            } else if resp.clicked() {
+                send_raw(cfg, &cfg.on_payload, out);
+            }
+        }
+
+        Kind::Switch => {
+            let on = st.switch_on.unwrap_or(false);
+            let size = vec2(64.0, 32.0);
+            center_v(ui, size.y + 24.0);
+            let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let t = ui.ctx().animate_bool(resp.id, on);
+            let off_col = ui.visuals().widgets.inactive.bg_fill;
+            let track = if st.switch_on.is_some() { lerp_color(off_col, accent, t) } else { off_col };
+            let p = ui.painter();
+            p.rect_filled(r, CornerRadius::same(16), track);
+            if !ui.is_enabled() || st.switch_on.is_none() {
+                p.rect_stroke(r, CornerRadius::same(16), ui.visuals().widgets.inactive.fg_stroke, StrokeKind::Inside);
+            }
+            let cx = egui::lerp((r.left() + 16.0)..=(r.right() - 16.0), t);
+            p.circle_filled(pos2(cx, r.center().y), 12.0, Color32::WHITE);
+            if resp.clicked() {
+                let new = !on;
+                st.switch_on = Some(new);
+                send_raw(cfg, if new { &cfg.on_payload } else { &cfg.off_payload }, out);
+            }
+            let text = match st.switch_on {
+                Some(true) => cfg.present(&cfg.on_payload),
+                Some(false) => cfg.present(&cfg.off_payload),
+                None => "unknown".into(),
+            };
+            ui.label(RichText::new(text).size(15.0));
+        }
+
+        Kind::Slider => {
+            let (lo, hi) = cfg.range();
+            if !st.slider_init {
+                st.slider = lo;
+                st.slider_init = true;
+            }
+            let text = cfg.present(&fmt_num(st.slider, cfg.decimals));
+            ui.label(RichText::new(text).size(20.0).strong());
+            let mut v = st.slider;
+            ui.spacing_mut().slider_rail_height = 8.0;
+            let resp = if cfg.vertical {
+                ui.spacing_mut().slider_width = (ui.available_height() - 6.0).max(30.0);
+                ui.add(make_slider(&mut v, lo, hi, cfg.step).vertical())
+            } else {
+                ui.spacing_mut().slider_width = (ui.available_width() - 12.0).max(30.0);
+                center_v(ui, 24.0);
+                ui.add(make_slider(&mut v, lo, hi, cfg.step))
+            };
+            st.slider = v;
+            st.slider_active = resp.dragged();
+            let send = if cfg.continuous {
+                resp.changed()
+            } else {
+                resp.drag_stopped() || (resp.changed() && !resp.dragged())
+            };
+            if send {
+                send_value(cfg, &fmt_num(v, cfg.decimals), out);
+            }
+        }
+
+        Kind::Text => {
+            let text = st
+                .disp_text
+                .clone()
+                .or_else(|| st.value.as_deref().map(|v| cfg.present(v)))
+                .unwrap_or_else(|| "\u{2014}".into());
+            center_v(ui, cfg.font_size * 1.3 + 14.0);
+            ui.add(Label::new(RichText::new(text).size(cfg.font_size.clamp(8.0, 200.0)).color(accent).strong()).wrap());
+            if st.last_ts > 0.0 {
+                ui.label(RichText::new(fmt_hms(st.last_ts)).size(11.0).weak());
+            }
+        }
+
+        Kind::Gauge => {
+            let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            let val = st.value.as_deref().and_then(parse_number);
+            draw_gauge(ui.painter(), ui.visuals(), r, cfg, val, accent);
+        }
+
+        Kind::Meter => {
+            let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            let val = st.value.as_deref().and_then(parse_number);
+            let (lo, hi) = cfg.range();
+            // Slightly past the ends = pegged needle, like a real meter.
+            let target = val.map(|v| ((v - lo) / (hi - lo)).clamp(-0.03, 1.03) as f32).unwrap_or(0.0);
+            let needle = ui.ctx().animate_value_with_time(Id::new(("needle", cfg.id)), target, 0.4);
+            draw_meter(&ui.painter_at(r), ui.visuals(), r, cfg, val, needle);
+        }
+
+        Kind::Digital => {
+            let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            let val = st.value.as_deref().and_then(parse_number);
+            draw_digital(&ui.painter_at(r), r, cfg, st, val, accent);
+        }
+
+        Kind::BarMeter => {
+            let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            let val = st.value.as_deref().and_then(parse_number);
+            draw_bar_meter(&ui.painter_at(r), ui.visuals(), r, cfg, st, val, now);
+            if cfg.peak_hold && now - st.peak_ts < 3.5 {
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+            }
+        }
+
+        Kind::Thermometer => {
+            let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            let val = st.value.as_deref().and_then(parse_number);
+            draw_thermometer(&ui.painter_at(r), ui.visuals(), r, cfg, val, accent);
+        }
+
+        Kind::Progress => {
+            let (lo, hi) = cfg.range();
+            let val = st.value.as_deref().and_then(parse_number);
+            let frac = val.map(|v| ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f32).unwrap_or(0.0);
+            let text = val.map(|v| cfg.present(&fmt_num(v, cfg.decimals))).unwrap_or_else(|| "\u{2014}".into());
+            center_v(ui, 26.0);
+            ui.add(egui::ProgressBar::new(frac).text(RichText::new(text).color(Color32::WHITE)).fill(accent).desired_height(26.0));
+        }
+
+        Kind::Led => {
+            let state = st.value.as_deref().and_then(|v| cfg.state_of(v));
+            let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            let radius = ((r.width().min(r.height() - 22.0)) / 2.0 * 0.7).max(6.0);
+            let c = pos2(r.center().x, r.center().y - 10.0);
+            let p = ui.painter();
+            match state {
+                Some(true) => {
+                    p.circle_filled(c, radius * 1.45, accent.gamma_multiply(0.18));
+                    p.circle_filled(c, radius * 1.2, accent.gamma_multiply(0.3));
+                    p.circle_filled(c, radius, accent);
+                    p.circle_filled(c - vec2(radius * 0.3, radius * 0.3), radius * 0.25, Color32::from_white_alpha(120));
+                }
+                Some(false) => {
+                    p.circle_filled(c, radius, lerp_color(accent, Color32::from_gray(40), 0.8));
+                }
+                None => {
+                    p.circle_stroke(c, radius, Stroke::new(2.0_f32, ui.visuals().weak_text_color()));
+                }
+            }
+            let text = st
+                .disp_text
+                .clone()
+                .or_else(|| st.value.as_deref().map(|v| cfg.present(v)))
+                .unwrap_or_else(|| "\u{2014}".into());
+            p.text(
+                pos2(r.center().x, r.bottom() - 2.0),
+                Align2::CENTER_BOTTOM,
+                text,
+                FontId::proportional(14.0),
+                ui.visuals().text_color(),
+            );
+        }
+
+        Kind::TextInput => {
+            center_v(ui, 30.0);
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 64.0).max(40.0);
+                let te = ui.add(TextEdit::singleline(&mut st.input).desired_width(w).hint_text("text to send"));
+                let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.button("Send").clicked() || enter {
+                    send_value(cfg, &st.input, out);
+                    if enter {
+                        te.request_focus();
+                    }
+                }
+            });
+        }
+
+        Kind::Combo => {
+            let opts = parse_pairs(&cfg.options);
+            let cur = st.value.as_deref().map(str::trim);
+            let sel = opts.iter().position(|(_, p)| Some(p.as_str()) == cur);
+            let text = match (sel, cur) {
+                (Some(i), _) => opts[i].0.clone(),
+                (None, Some(c)) => c.to_string(),
+                _ => "\u{2014}".into(),
+            };
+            center_v(ui, 28.0);
+            let mut picked = None;
+            egui::ComboBox::from_id_salt(("combo", cfg.id))
+                .width((ui.available_width() - 8.0).max(60.0))
+                .selected_text(RichText::new(text).size(16.0))
+                .show_ui(ui, |ui| {
+                    for (i, (label, payload)) in opts.iter().enumerate() {
+                        if ui.selectable_label(sel == Some(i), label).clicked() {
+                            picked = Some(payload.clone());
+                        }
+                    }
+                });
+            if let Some(p) = picked {
+                send_raw(cfg, &p, out);
+                st.value = Some(p);
+            }
+        }
+
+        Kind::Radio => {
+            let opts = parse_pairs(&cfg.options);
+            let cur = st.value.as_deref().map(str::trim);
+            let n = opts.len().max(1) as f32;
+            let gap = 6.0;
+            let bw = ((ui.available_width() - gap * (n - 1.0)) / n).max(48.0);
+            let bh = ui.available_height().clamp(24.0, 44.0);
+            center_v(ui, bh);
+            let mut picked = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(gap, gap);
+                for (label, payload) in &opts {
+                    let selected = Some(payload.as_str()) == cur;
+                    let mut text = RichText::new(label).size(15.0);
+                    if selected {
+                        text = text.color(Color32::WHITE);
+                    }
+                    let mut b = egui::Button::new(text).min_size(vec2(bw, bh)).corner_radius(CornerRadius::same(6));
+                    if selected {
+                        b = b.fill(accent);
+                    }
+                    if ui.add(b).clicked() {
+                        picked = Some(payload.clone());
+                    }
+                }
+            });
+            if let Some(p) = picked {
+                send_raw(cfg, &p, out);
+                st.value = Some(p);
+            }
+        }
+
+        Kind::Color => {
+            let h = (ui.available_height() - 24.0).clamp(20.0, 64.0);
+            let w = ui.available_width().clamp(40.0, 180.0);
+            center_v(ui, h + 22.0);
+            ui.spacing_mut().interact_size = vec2(w, h);
+            let resp = egui::color_picker::color_edit_button_srgb(ui, &mut st.color);
+            if resp.changed() {
+                st.color_pending = true;
+            }
+            if st.color_pending {
+                if now - st.color_last >= 0.25 {
+                    send_value(cfg, &cfg.color_format.format(st.color), out);
+                    st.color_last = now;
+                    st.color_pending = false;
+                } else {
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
+            }
+            ui.label(RichText::new(ColorFormat::Hex.format(st.color)).monospace().size(12.0));
+        }
+
+        Kind::Chart => {
+            let (r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            draw_chart(&ui.painter_at(r), ui.visuals(), r, cfg, &st.series, accent);
+        }
+
+        Kind::Log => {
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("log", cfg.id))
+                    .auto_shrink([false; 2])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if st.log.is_empty() {
+                            ui.label(RichText::new("no messages yet").weak());
+                        }
+                        for line in &st.log {
+                            ui.add(Label::new(RichText::new(line).monospace().size(11.0)).truncate());
+                        }
+                    });
+            });
+        }
+    }
+}
+
+fn make_slider(v: &mut f64, lo: f64, hi: f64, step: f64) -> egui::Slider<'_> {
+    let s = egui::Slider::new(v, lo..=hi).show_value(false).trailing_fill(true);
+    if step > 0.0 {
+        s.step_by(step)
+    } else {
+        s
+    }
+}
+
+/// Blue (cold) -> cyan -> green -> yellow -> red (hot), `t` in 0..=1.
+fn heat_color(t: f32) -> Color32 {
+    const STOPS: [(f32, [u8; 3]); 5] = [
+        (0.0, [0x2f, 0x6f, 0xe0]),
+        (0.3, [0x1f, 0xb5, 0xc9]),
+        (0.5, [0x3c, 0xc0, 0x5a]),
+        (0.75, [0xf2, 0xc0, 0x1e]),
+        (1.0, [0xe0, 0x3b, 0x2f]),
+    ];
+    let t = t.clamp(0.0, 1.0);
+    for w in STOPS.windows(2) {
+        let ((t0, c0), (t1, c1)) = (w[0], w[1]);
+        if t <= t1 {
+            let f = (t - t0) / (t1 - t0);
+            let c = |a: [u8; 3]| Color32::from_rgb(a[0], a[1], a[2]);
+            return lerp_color(c(c0), c(c1), f);
+        }
+    }
+    Color32::from_rgb(0xe0, 0x3b, 0x2f)
+}
+
+/// Value color: one fixed color, or cold-to-hot along the range.
+fn value_color(cfg: &WidgetCfg, frac: f32, accent: Color32) -> Color32 {
+    if cfg.gradient {
+        heat_color(frac)
+    } else {
+        accent
+    }
+}
+
+/// Text for a scale value, with as many decimals as the step needs.
+fn tick_label(v: f64, step: f64) -> String {
+    let decimals = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else { 2 };
+    let v = if v.abs() < step * 1e-6 { 0.0 } else { v }; // no "-0"
+    fmt_num(v, decimals)
+}
+
+fn draw_gauge(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val: Option<f64>, accent: Color32) {
+    let (lo, hi) = cfg.range();
+    let ticks = cfg.ticks.min(50);
+    // Bounding box of a 240° arc of radius r with stroke t: width 2r + t,
+    // height r + t/2 (above center) + r·sin(30°) + t/2 (below). With
+    // t = 0.16r that is 2.16r × 1.66r, plus a line for the min/max labels
+    // under the arc ends when there are no numbered ticks.
+    let label_size = (rect.height() * 0.07).clamp(10.0, 13.0);
+    let label_h = if ticks == 0 { label_size + 3.0 } else { 2.0 };
+    let radius = ((rect.width() / 2.16).min((rect.height() - label_h) / 1.66) * 0.96).max(10.0);
+    let thick = radius * 0.16;
+    let total_h = 1.66 * radius + label_h;
+    let top = rect.top() + ((rect.height() - total_h) / 2.0).max(0.0);
+    let center = pos2(rect.center().x, top + thick / 2.0 + radius);
+    let a0 = 150f32.to_radians();
+    let sweep = 240f32.to_radians();
+    let at = |a: f32, r: f32| center + vec2(a.cos(), a.sin()) * r;
+    let frac = val.map(|v| ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f32);
+
+    if cfg.gradient {
+        // Faint full color scale as the background, then the value part.
+        let n = 60;
+        let seg = sweep / n as f32;
+        for i in 0..n {
+            let t = (i as f32 + 0.5) / n as f32;
+            let lit = frac.is_some_and(|f| t <= f);
+            let c = heat_color(t);
+            let c = if lit { c } else { c.gamma_multiply(0.22) };
+            let a = a0 + seg * i as f32;
+            // Overlap segments slightly so no seams show.
+            let pts: Vec<Pos2> = (0..=4).map(|k| at(a + (seg * 1.08) * k as f32 / 4.0, radius)).collect();
+            p.add(Shape::line(pts, Stroke::new(thick, c)));
+        }
+    } else {
+        let arc = |from: f32, to: f32| -> Vec<Pos2> {
+            let n = 64;
+            (0..=n).map(|i| at(from + (to - from) * i as f32 / n as f32, radius)).collect()
+        };
+        p.add(Shape::line(arc(a0, a0 + sweep), Stroke::new(thick, vis.widgets.inactive.bg_fill)));
+        if let Some(f) = frac.filter(|f| *f > 0.0) {
+            p.add(Shape::line(arc(a0, a0 + sweep * f), Stroke::new(thick, accent)));
+        }
+    }
+
+    let weak = vis.weak_text_color();
+    if ticks > 0 {
+        // Marks just inside the arc, numbers inside the marks.
+        let r_out = radius - thick / 2.0 - 1.0;
+        let major_len = (thick * 0.7).max(4.0);
+        let minor_len = major_len * 0.5;
+        let minor = cfg.minor_ticks.min(10);
+        let total = ticks * (minor + 1);
+        for i in 0..=total {
+            let a = a0 + sweep * i as f32 / total as f32;
+            let major = i % (minor + 1) == 0;
+            let (len, w) = if major { (major_len, 1.6_f32) } else { (minor_len, 1.0_f32) };
+            p.line_segment([at(a, r_out), at(a, r_out - len)], Stroke::new(w, weak));
+        }
+        let font = (radius * 0.13).clamp(8.0, 13.0);
+        if radius >= 40.0 {
+            let step = (hi - lo) / ticks as f64;
+            let r_lab = r_out - major_len - font * 0.9;
+            for i in 0..=ticks {
+                let a = a0 + sweep * i as f32 / ticks as f32;
+                let v = lo + step * i as f64;
+                p.text(at(a, r_lab), Align2::CENTER_CENTER, tick_label(v, step), FontId::proportional(font), weak);
+            }
+        }
+    } else {
+        let small = FontId::proportional(label_size);
+        let end = |a: f32| at(a, radius) + vec2(0.0, thick / 2.0 + 2.0);
+        p.text(end(a0), Align2::CENTER_TOP, fmt_num(lo, -1), small.clone(), weak);
+        p.text(end(a0 + sweep), Align2::CENTER_TOP, fmt_num(hi, -1), small, weak);
+    }
+
+    let text = val.map(|v| cfg.present(&fmt_num(v, cfg.decimals))).unwrap_or_else(|| "\u{2014}".into());
+    let size = if ticks > 0 { radius * 0.24 } else { radius * 0.3 };
+    let color = match frac {
+        Some(f) if cfg.gradient => value_color(cfg, f, accent),
+        _ => vis.strong_text_color(),
+    };
+    p.text(center + vec2(0.0, radius * 0.12), Align2::CENTER_CENTER, text, FontId::proportional(size.max(10.0)), color);
+}
+
+// ---- electrical measuring widgets --------------------------------------
+
+pub fn named_color(name: &str) -> Option<Color32> {
+    let c = |r, g, b| Some(Color32::from_rgb(r, g, b));
+    match name.trim().to_ascii_lowercase().as_str() {
+        "red" => c(0xe0, 0x3b, 0x2f),
+        "orange" => c(0xf0, 0x8a, 0x24),
+        "yellow" => c(0xf2, 0xc0, 0x1e),
+        "green" => c(0x3c, 0xc0, 0x5a),
+        "blue" => c(0x2f, 0x6f, 0xe0),
+        "cyan" => c(0x1f, 0xb5, 0xc9),
+        "gray" | "grey" => c(0x88, 0x88, 0x88),
+        other => parse_color(other).map(|[r, g, b]| Color32::from_rgb(r, g, b)),
+    }
+}
+
+/// Zones written as lines `from..to=color`; `..x` and `x..` are open-ended.
+fn parse_zones(text: &str) -> Vec<(f64, f64, Color32)> {
+    text.lines()
+        .filter_map(|line| {
+            let (range, color) = line.split_once('=')?;
+            let (a, b) = range.split_once("..")?;
+            let a = if a.trim().is_empty() { f64::NEG_INFINITY } else { a.trim().parse().ok()? };
+            let b = if b.trim().is_empty() { f64::INFINITY } else { b.trim().parse().ok()? };
+            Some((a.min(b), a.max(b), named_color(color)?))
+        })
+        .collect()
+}
+
+fn zone_at(zones: &[(f64, f64, Color32)], v: f64) -> Option<Color32> {
+    zones.iter().find(|(a, b, _)| v >= *a && v <= *b).map(|z| z.2)
+}
+
+/// Value and unit text, e.g. ("12.3", "mA").
+fn measure_text(cfg: &WidgetCfg, v: f64) -> (String, String) {
+    let (x, prefix) = if cfg.si_prefix && v != 0.0 {
+        const PREFIXES: [(f64, &str); 7] =
+            [(1e9, "G"), (1e6, "M"), (1e3, "k"), (1.0, ""), (1e-3, "m"), (1e-6, "\u{b5}"), (1e-9, "n")];
+        let a = v.abs();
+        let (f, p) = PREFIXES.iter().copied().find(|(f, _)| a >= *f).unwrap_or((1e-9, "n"));
+        (v / f, p)
+    } else {
+        (v, "")
+    };
+    let num = if cfg.decimals >= 0 {
+        fmt_num(x, cfg.decimals)
+    } else {
+        // About 4 significant digits.
+        let a = x.abs();
+        fmt_num(x, if a >= 1000.0 { 0 } else if a >= 100.0 { 1 } else if a >= 10.0 { 2 } else { 3 })
+    };
+    (num, format!("{prefix}{}", cfg.unit.trim()))
+}
+
+fn measure_string(cfg: &WidgetCfg, v: f64) -> String {
+    let (n, u) = measure_text(cfg, v);
+    if u.is_empty() {
+        n
+    } else {
+        format!("{n} {u}")
+    }
+}
+
+/// Classic moving-coil panel meter. `needle` is 0..1 along the scale.
+fn draw_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val: Option<f64>, needle: f32) {
+    let (lo, hi) = cfg.range();
+    let zones = parse_zones(&cfg.zones);
+    let value_h = 22.0;
+    let face = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - value_h)).shrink(3.0);
+    if face.height() < 40.0 || face.width() < 60.0 {
+        return;
+    }
+    let paper = Color32::from_rgb(0xf3, 0xee, 0xdf);
+    let ink = Color32::from_rgb(0x26, 0x26, 0x26);
+    p.rect_filled(face, CornerRadius::same(6), paper);
+    p.rect_stroke(face, CornerRadius::same(6), Stroke::new(3.0_f32, Color32::from_rgb(0x2a, 0x2a, 0x2a)), StrokeKind::Outside);
+
+    let font = (face.height() * 0.08).clamp(8.0, 13.0);
+    let half = 50f32.to_radians(); // the scale spans 100°
+    let pivot = pos2(face.center().x, face.bottom() - face.height() * 0.07);
+    let major_len = (face.height() * 0.07).max(4.0);
+    let r_by_h = pivot.y - face.top() - major_len - font * 1.7;
+    let r_by_w = (face.width() / 2.0 - font * 1.6) / half.sin();
+    let radius = r_by_h.min(r_by_w).max(15.0);
+    let ang = |f: f32| -std::f32::consts::FRAC_PI_2 - half + 2.0 * half * f;
+    let at = |f: f32, r: f32| pivot + vec2(ang(f).cos(), ang(f).sin()) * r;
+    let arc = |f0: f32, f1: f32, r: f32| -> Vec<Pos2> {
+        (0..=40).map(|i| at(f0 + (f1 - f0) * i as f32 / 40.0, r)).collect()
+    };
+
+    // Colored zone bands just inside the scale line.
+    let band_w = (radius * 0.07).max(3.0);
+    for (a, b, c) in &zones {
+        let fa = ((a.max(lo) - lo) / (hi - lo)) as f32;
+        let fb = ((b.min(hi) - lo) / (hi - lo)) as f32;
+        if fb > fa {
+            p.add(Shape::line(arc(fa, fb, radius - band_w / 2.0 - 1.0), Stroke::new(band_w, c.gamma_multiply(0.85))));
+        }
+    }
+    p.add(Shape::line(arc(0.0, 1.0, radius), Stroke::new(1.5_f32, ink)));
+
+    // Ticks outside the scale line, numbers above them.
+    let ticks = cfg.ticks.clamp(1, 20);
+    let minor = cfg.minor_ticks.min(10);
+    let total = ticks * (minor + 1);
+    for i in 0..=total {
+        let f = i as f32 / total as f32;
+        let major = i % (minor + 1) == 0;
+        let (len, w) = if major { (major_len, 1.6_f32) } else { (major_len * 0.5, 1.0_f32) };
+        p.line_segment([at(f, radius), at(f, radius + len)], Stroke::new(w, ink));
+    }
+    let step = (hi - lo) / ticks as f64;
+    for i in 0..=ticks {
+        let f = i as f32 / ticks as f32;
+        let v = lo + step * i as f64;
+        p.text(at(f, radius + major_len + font * 0.75), Align2::CENTER_CENTER, tick_label(v, step), FontId::proportional(font), ink);
+    }
+
+    // Big unit letter on the dial.
+    if !cfg.unit.trim().is_empty() {
+        p.text(
+            pos2(pivot.x, pivot.y - radius * 0.42),
+            Align2::CENTER_CENTER,
+            cfg.unit.trim(),
+            FontId::proportional((radius * 0.26).clamp(10.0, 48.0)),
+            ink.gamma_multiply(0.7),
+        );
+    }
+
+    // Needle with a counterweight and pivot cap.
+    let red = Color32::from_rgb(0xc8, 0x1e, 0x1e);
+    let tip = at(needle, radius * 1.03);
+    let tail = at(needle, -radius * 0.08);
+    p.line_segment([tail, tip], Stroke::new(2.0_f32, red));
+    p.circle_filled(pivot, (radius * 0.05).max(3.0), Color32::from_rgb(0x30, 0x30, 0x30));
+
+    // Exact value under the dial.
+    let (text, color) = match val {
+        Some(v) => (measure_string(cfg, v), zone_at(&zones, v).unwrap_or(vis.strong_text_color())),
+        None => ("\u{2014}".into(), vis.weak_text_color()),
+    };
+    p.text(pos2(rect.center().x, rect.bottom() - 1.0), Align2::CENTER_BOTTOM, text, FontId::proportional(16.0), color);
+}
+
+/// Bits a..g of a 7-segment digit (a = top, then clockwise, g = middle).
+fn seven_seg_mask(c: char) -> u8 {
+    match c {
+        '0' => 0b011_1111,
+        '1' => 0b000_0110,
+        '2' => 0b101_1011,
+        '3' => 0b100_1111,
+        '4' => 0b110_0110,
+        '5' => 0b110_1101,
+        '6' => 0b111_1101,
+        '7' => 0b000_0111,
+        '8' => 0b111_1111,
+        '9' => 0b110_1111,
+        '-' => 0b100_0000,
+        'E' => 0b111_1001,
+        'r' => 0b101_0000,
+        _ => 0,
+    }
+}
+
+/// One slanted 7-segment digit of height `h` at `origin` (top-left).
+fn draw_seven_seg(p: &Painter, origin: Pos2, h: f32, mask: u8, lit: Color32, ghost: Color32) {
+    let w = h * 0.5;
+    let t = h * 0.13;
+    let ht = t / 2.0;
+    let gap = t * 0.18;
+    let bottom = origin.y + h;
+    let skew = |q: (f32, f32)| pos2(q.0 + 0.08 * (bottom - q.1), q.1);
+    let (l, r) = (origin.x + ht, origin.x + w - ht);
+    let (top, mid, bot) = (origin.y + ht, origin.y + h / 2.0, bottom - ht);
+    // Points go clockwise on screen, as egui expects for convex shapes.
+    let hseg = |x0: f32, x1: f32, y: f32| -> Vec<Pos2> {
+        let (x0, x1) = (x0 + gap, x1 - gap);
+        [(x0, y), (x0 + ht, y - ht), (x1 - ht, y - ht), (x1, y), (x1 - ht, y + ht), (x0 + ht, y + ht)]
+            .into_iter()
+            .map(skew)
+            .collect()
+    };
+    let vseg = |x: f32, y0: f32, y1: f32| -> Vec<Pos2> {
+        let (y0, y1) = (y0 + gap, y1 - gap);
+        [(x, y0), (x + ht, y0 + ht), (x + ht, y1 - ht), (x, y1), (x - ht, y1 - ht), (x - ht, y0 + ht)]
+            .into_iter()
+            .map(skew)
+            .collect()
+    };
+    let segs = [
+        hseg(l, r, top),
+        vseg(r, top, mid),
+        vseg(r, mid, bot),
+        hseg(l, r, bot),
+        vseg(l, mid, bot),
+        vseg(l, top, mid),
+        hseg(l, r, mid),
+    ];
+    for (i, pts) in segs.into_iter().enumerate() {
+        let color = if mask >> i & 1 == 1 { lit } else { ghost };
+        p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+    }
+}
+
+/// Multimeter-style LCD readout.
+fn draw_digital(p: &Painter, rect: Rect, cfg: &WidgetCfg, st: &WState, val: Option<f64>, accent: Color32) {
+    let zones = parse_zones(&cfg.zones);
+    let panel = rect.shrink(1.0);
+    p.rect_filled(panel, CornerRadius::same(6), Color32::from_rgb(0x0b, 0x10, 0x0d));
+    p.rect_stroke(panel, CornerRadius::same(6), Stroke::new(1.0_f32, Color32::from_gray(70)), StrokeKind::Inside);
+    let lit = val.and_then(|v| zone_at(&zones, v)).unwrap_or(accent);
+    let ghost = lit.gamma_multiply(0.07);
+    let (num, unit) = match val {
+        Some(v) => measure_text(cfg, v),
+        None => ("----".to_string(), cfg.unit.trim().to_string()),
+    };
+
+    let minmax_h = if cfg.show_minmax { 15.0 } else { 0.0 };
+    let inner = panel.shrink(8.0);
+    let area_h = (inner.height() - minmax_h).max(10.0);
+    let cells = num.chars().filter(|c| *c != '.').count() as f32;
+    let dots = num.chars().filter(|c| *c == '.').count() as f32;
+    let unit_chars = unit.chars().count() as f32;
+    // Width per unit of digit height: digit cell, decimal point, unit text.
+    let per_h = cells * 0.62 + dots * 0.22 + if unit_chars > 0.0 { 0.15 + unit_chars * 0.33 } else { 0.0 };
+    let h = (area_h * 0.85).min(inner.width() / per_h.max(0.5)).max(8.0);
+    let mut x = inner.center().x - per_h * h / 2.0;
+    let top = inner.top() + (area_h - h) / 2.0;
+    for c in num.chars() {
+        if c == '.' {
+            let d = h * 0.12;
+            p.rect_filled(Rect::from_min_size(pos2(x + 0.02 * h, top + h - d), vec2(d, d)), 1.0, lit);
+            x += 0.22 * h;
+        } else {
+            draw_seven_seg(p, pos2(x, top), h, seven_seg_mask(c), lit, ghost);
+            x += 0.62 * h;
+        }
+    }
+    if unit_chars > 0.0 {
+        p.text(pos2(x + 0.15 * h, top + h), Align2::LEFT_BOTTOM, unit, FontId::proportional(h * 0.5), lit);
+    }
+    if cfg.show_minmax {
+        if let (Some(a), Some(b)) = (st.vmin, st.vmax) {
+            p.text(
+                pos2(panel.center().x, panel.bottom() - 4.0),
+                Align2::CENTER_BOTTOM,
+                format!("min {}   max {}", measure_string(cfg, a), measure_string(cfg, b)),
+                FontId::monospace(10.5),
+                Color32::from_gray(150),
+            );
+        }
+    }
+}
+
+/// Segmented LED bar, green -> yellow -> red (or the configured zones).
+fn draw_bar_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, st: &WState, val: Option<f64>, now: f64) {
+    let (lo, hi) = cfg.range();
+    let zones = parse_zones(&cfg.zones);
+    let n = cfg.segments.clamp(4, 60) as usize;
+    let frac = val.map(|v| ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f32);
+    let seg_color = |i: usize| {
+        let t = (i as f32 + 0.5) / n as f32;
+        zone_at(&zones, lo + (hi - lo) * t as f64).unwrap_or(if t < 0.7 {
+            Color32::from_rgb(0x3c, 0xc0, 0x5a)
+        } else if t < 0.9 {
+            Color32::from_rgb(0xf2, 0xc0, 0x1e)
+        } else {
+            Color32::from_rgb(0xe0, 0x3b, 0x2f)
+        })
+    };
+    let lit_count = frac.map(|f| (f * n as f32).round() as usize).unwrap_or(0);
+    let peak_seg = (cfg.peak_hold && now - st.peak_ts < 3.0 && st.peak_ts > 0.0)
+        .then(|| ((((st.peak - lo) / (hi - lo)) as f32 * n as f32).round() as usize).clamp(1, n) - 1);
+
+    let (text, color) = match val {
+        Some(v) => (
+            measure_string(cfg, v),
+            if lit_count > 0 { seg_color(lit_count - 1) } else { vis.strong_text_color() },
+        ),
+        None => ("\u{2014}".into(), vis.weak_text_color()),
+    };
+    let text_size = (rect.height() * 0.18).clamp(14.0, 26.0);
+    p.text(pos2(rect.center().x, rect.top()), Align2::CENTER_TOP, text, FontId::proportional(text_size), color);
+
+    let small = FontId::proportional(10.0);
+    let weak = vis.weak_text_color();
+    let area = Rect::from_min_max(pos2(rect.left(), rect.top() + text_size + 6.0), rect.max);
+    if area.height() < 12.0 {
+        return;
+    }
+    let gap = 2.0;
+    let draw = |i: usize, seg: Rect| {
+        let on = i < lit_count || peak_seg == Some(i);
+        let c = seg_color(i);
+        p.rect_filled(seg, CornerRadius::same(2), if on { c } else { c.gamma_multiply(0.14) });
+    };
+    if cfg.vertical {
+        let bar_w = (area.width() * 0.35).clamp(12.0, 44.0);
+        let bar = Rect::from_min_max(pos2(area.center().x - bar_w / 2.0, area.top()), pos2(area.center().x + bar_w / 2.0, area.bottom()));
+        let sh = (bar.height() - gap * (n - 1) as f32) / n as f32;
+        for i in 0..n {
+            let y1 = bar.bottom() - i as f32 * (sh + gap);
+            draw(i, Rect::from_min_max(pos2(bar.left(), y1 - sh), pos2(bar.right(), y1)));
+        }
+        p.text(pos2(bar.right() + 4.0, bar.top()), Align2::LEFT_TOP, fmt_num(hi, -1), small.clone(), weak);
+        p.text(pos2(bar.right() + 4.0, bar.bottom()), Align2::LEFT_BOTTOM, fmt_num(lo, -1), small, weak);
+    } else {
+        let bar_h = (area.height() - 14.0).clamp(8.0, 34.0);
+        let bar = Rect::from_min_size(pos2(area.left() + 2.0, area.top()), vec2(area.width() - 4.0, bar_h));
+        let sw = (bar.width() - gap * (n - 1) as f32) / n as f32;
+        for i in 0..n {
+            let x0 = bar.left() + i as f32 * (sw + gap);
+            draw(i, Rect::from_min_size(pos2(x0, bar.top()), vec2(sw, bar_h)));
+        }
+        p.text(pos2(bar.left(), bar.bottom() + 2.0), Align2::LEFT_TOP, fmt_num(lo, -1), small.clone(), weak);
+        p.text(pos2(bar.right(), bar.bottom() + 2.0), Align2::RIGHT_TOP, fmt_num(hi, -1), small, weak);
+    }
+}
+
+/// A vertical thermometer: bulb, tube, colored "mercury" and a scale.
+fn draw_thermometer(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val: Option<f64>, accent: Color32) {
+    let (lo, hi) = cfg.range();
+    let frac = val.map(|v| ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f32);
+    let fill = frac.map(|f| value_color(cfg, f, accent)).unwrap_or(vis.weak_text_color());
+
+    // Value on top.
+    let text = val.map(|v| cfg.present(&fmt_num(v, cfg.decimals))).unwrap_or_else(|| "\u{2014}".into());
+    let text_size = (rect.height() * 0.11).clamp(12.0, 26.0);
+    let text_color = if frac.is_some() && cfg.gradient { fill } else { vis.strong_text_color() };
+    p.text(pos2(rect.center().x, rect.top()), Align2::CENTER_TOP, text, FontId::proportional(text_size), text_color);
+
+    let area = Rect::from_min_max(pos2(rect.left(), rect.top() + text_size + 8.0), rect.max);
+    if area.height() < 40.0 {
+        return;
+    }
+    let tube_w = (area.height() * 0.09).clamp(8.0, 18.0);
+    let bulb_r = tube_w * 0.95;
+    let ticks = cfg.ticks.min(50);
+    let font = (tube_w * 0.75).clamp(8.0, 12.0);
+    // Shift left a little so tube + labels are centered together.
+    let label_room = if ticks > 0 { tube_w * 0.6 + font * 2.2 } else { 0.0 };
+    let cx = area.center().x - label_room / 2.0;
+    let bulb_c = pos2(cx, area.bottom() - bulb_r - 1.0);
+    let tube_top = area.top() + tube_w / 2.0;
+    // Scale runs from just above the bulb to just below the tube's end.
+    let y_lo = bulb_c.y - bulb_r - tube_w * 0.3;
+    let y_hi = tube_top + tube_w * 0.5;
+    let y_of = |f: f32| y_lo + (y_hi - y_lo) * f;
+
+    let glass = vis.widgets.inactive.bg_fill;
+    let outline = Stroke::new(1.0_f32, vis.widgets.inactive.fg_stroke.color.gamma_multiply(0.6));
+    let tube = Rect::from_min_max(pos2(cx - tube_w / 2.0, tube_top - tube_w / 2.0), pos2(cx + tube_w / 2.0, bulb_c.y));
+    let round = CornerRadius::same((tube_w / 2.0).min(127.0) as u8);
+    p.rect_filled(tube, round, glass);
+    p.circle_filled(bulb_c, bulb_r + 2.0, glass);
+    p.rect_stroke(tube, round, outline, StrokeKind::Outside);
+    p.circle_stroke(bulb_c, bulb_r + 2.0, outline);
+    // Cover the outline where tube and bulb meet.
+    p.rect_filled(
+        Rect::from_center_size(pos2(cx, bulb_c.y - bulb_r * 0.6), vec2(tube_w - 0.5, bulb_r)),
+        0.0,
+        glass,
+    );
+
+    // Mercury.
+    let inner_w = tube_w * 0.5;
+    p.circle_filled(bulb_c, bulb_r - 1.5, fill);
+    if let Some(f) = frac {
+        let top_y = y_of(f);
+        let col = Rect::from_min_max(pos2(cx - inner_w / 2.0, top_y), pos2(cx + inner_w / 2.0, bulb_c.y));
+        p.rect_filled(col, CornerRadius::same((inner_w / 2.0).min(127.0) as u8), fill);
+    }
+
+    // Scale on the right of the tube.
+    if ticks > 0 {
+        let x0 = cx + tube_w / 2.0 + 3.0;
+        let minor = cfg.minor_ticks.min(10);
+        let total = ticks * (minor + 1);
+        let weak = vis.weak_text_color();
+        for i in 0..=total {
+            let y = y_of(i as f32 / total as f32);
+            let major = i % (minor + 1) == 0;
+            let (len, w) = if major { (tube_w * 0.6, 1.4_f32) } else { (tube_w * 0.3, 1.0_f32) };
+            p.line_segment([pos2(x0, y), pos2(x0 + len, y)], Stroke::new(w, weak));
+        }
+        let step = (hi - lo) / ticks as f64;
+        let spacing = (y_lo - y_hi) / ticks as f32;
+        if spacing >= font * 1.1 {
+            for i in 0..=ticks {
+                let y = y_of(i as f32 / ticks as f32);
+                let v = lo + step * i as f64;
+                p.text(pos2(x0 + tube_w * 0.6 + 3.0, y), Align2::LEFT_CENTER, tick_label(v, step), FontId::proportional(font), weak);
+            }
+        }
+    }
+}
+
+fn draw_chart(p: &Painter, vis: &egui::Visuals, r: Rect, cfg: &WidgetCfg, series: &VecDeque<(f64, f64)>, accent: Color32) {
+    let small = FontId::proportional(10.0);
+    if let Some(&(_, v)) = series.back() {
+        p.text(r.right_top(), Align2::RIGHT_TOP, cfg.present(&fmt_num(v, cfg.decimals)), FontId::proportional(16.0), accent);
+    }
+    let plot = Rect::from_min_max(pos2(r.left() + 40.0, r.top() + 22.0), pos2(r.right() - 4.0, r.bottom() - 14.0));
+    if plot.width() < 20.0 || plot.height() < 20.0 {
+        return;
+    }
+    if series.is_empty() {
+        p.text(plot.center(), Align2::CENTER_CENTER, "waiting for numbers\u{2026}", small, vis.weak_text_color());
+        return;
+    }
+    let (mut lo, mut hi) = if cfg.max > cfg.min {
+        (cfg.min, cfg.max)
+    } else {
+        series.iter().fold((f64::MAX, f64::MIN), |(a, b), &(_, v)| (a.min(v), b.max(v)))
+    };
+    if hi - lo < 1e-9 {
+        lo -= 1.0;
+        hi += 1.0;
+    }
+    let t0 = series.front().map(|s| s.0).unwrap_or(0.0);
+    let t1 = series.back().map(|s| s.0).unwrap_or(0.0);
+    let span = (t1 - t0).max(1e-3);
+    let grid = Stroke::new(1.0_f32, vis.weak_text_color().gamma_multiply(0.3));
+    for k in 0..=3 {
+        let f = k as f32 / 3.0;
+        let y = plot.bottom() - plot.height() * f;
+        p.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], grid);
+        let v = lo + (hi - lo) * f as f64;
+        let label = if (hi - lo) >= 10.0 { fmt_num(v, 0) } else { fmt_num(v, 2) };
+        p.text(pos2(plot.left() - 4.0, y), Align2::RIGHT_CENTER, label, small.clone(), vis.weak_text_color());
+    }
+    let pts: Vec<Pos2> = series
+        .iter()
+        .map(|&(t, v)| {
+            let x = plot.left() + ((t - t0) / span) as f32 * plot.width();
+            let fy = ((v - lo) / (hi - lo)).clamp(-0.05, 1.05) as f32;
+            pos2(x, plot.bottom() - fy * plot.height())
+        })
+        .collect();
+    if pts.len() == 1 {
+        p.circle_filled(pts[0], 3.0, accent);
+    } else {
+        p.add(Shape::line(pts, Stroke::new(2.0_f32, accent)));
+    }
+    p.text(plot.left_bottom() + vec2(0.0, 2.0), Align2::LEFT_TOP, fmt_hms(t0), small.clone(), vis.weak_text_color());
+    p.text(plot.right_bottom() + vec2(0.0, 2.0), Align2::RIGHT_TOP, fmt_hms(t1), small, vis.weak_text_color());
+}
+
+// ---------------------------------------------------------------------------
+// Widget editor window
+// ---------------------------------------------------------------------------
+
+pub fn editor_window(ctx: &egui::Context, dui: &mut DashUi, dashboards: &mut [Dashboard], states: &mut HashMap<u64, WState>, out: &mut Vec<DashAction>) {
+    let Some(ed) = dui.editor.as_mut() else { return };
+    let mut open = true;
+    let mut save = false;
+    let mut close = false;
+    let mut delete = false;
+    let title = if ed.is_new { "Add widget" } else { "Edit widget" };
+    egui::Window::new(title)
+        .id(Id::new("widget-editor"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(460.0)
+        .show(ctx, |ui| {
+            let c = &mut ed.cfg;
+            egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() * 0.7).show(ui, |ui| {
+                egui::Grid::new("widget-editor-grid").num_columns(2).spacing([12.0, 6.0]).striped(false).show(ui, |ui| {
+                    editor_fields(ui, c);
+                });
+                ui.add_space(6.0);
+                script_section(ui, c, &mut ed.script_tab);
+            });
+
+            // Validation
+            let mut problems = Vec::new();
+            if !c.sub_topic.trim().is_empty() && !valid_filter(c.sub_topic.trim()) {
+                problems.push("The state topic is not a valid topic filter.");
+            }
+            if c.kind.publishes() {
+                if !c.pub_topic.trim().is_empty() && !valid_topic(c.pub_topic.trim()) {
+                    problems.push("The command topic must not contain # or + wildcards.");
+                } else if !valid_topic(c.publish_topic()) && c.on_tap.trim().is_empty() {
+                    problems.push("Set a command topic (or a state topic without wildcards), or an \u{201c}on tap\u{201d} script.");
+                }
+            } else if c.kind.subscribes() && c.sub_topic.trim().is_empty() && c.on_timer.trim().is_empty() {
+                problems.push("Set the state topic this widget shows (or give it an \u{201c}on timer\u{201d} script).");
+            }
+            if !c.on_timer.trim().is_empty() && c.timer_secs < 0.2 {
+                problems.push("The timer interval must be at least 0.2 s.");
+            }
+            for p in &problems {
+                ui.colored_label(ui.visuals().error_fg_color, *p);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(problems.is_empty(), egui::Button::new("Save")).clicked() {
+                    save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+                if !ed.is_new {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Delete widget").clicked() {
+                            delete = true;
+                        }
+                    });
+                }
+            });
+        });
+
+    if save {
+        let Some(ed) = dui.editor.take() else { return };
+        let Some(dash) = dashboards.get_mut(ed.dash) else { return };
+        let mut cfg = ed.cfg;
+        cfg.sub_topic = cfg.sub_topic.trim().to_string();
+        cfg.pub_topic = cfg.pub_topic.trim().to_string();
+        cfg.w = cfg.w.clamp(1, dash.columns.max(1));
+        cfg.h = cfg.h.max(1);
+        let id = cfg.id;
+        if let Some(pos) = dash.widgets.iter().position(|w| w.id == id) {
+            // Keep the place it has now (it may have been moved meanwhile),
+            // unless the new size no longer fits there.
+            let (col, row, w, h) = (dash.widgets[pos].col, dash.widgets[pos].row, cfg.w, cfg.h);
+            (cfg.col, cfg.row) = (col, row);
+            dash.widgets[pos] = cfg;
+            if col + w > dash.columns.max(1) || dash.collides(col, row, w, h, id) {
+                let slot = dash.free_slot(w, h, id);
+                (dash.widgets[pos].col, dash.widgets[pos].row) = slot;
+            }
+        } else {
+            (cfg.col, cfg.row) = dash.free_slot(cfg.w, cfg.h, id);
+            dash.widgets.push(cfg);
+        }
+        states.remove(&id);
+        out.push(DashAction::SubsChanged);
+        out.push(DashAction::Changed);
+        out.push(DashAction::Seed(id));
+    } else if delete {
+        if let Some(ed) = dui.editor.take() {
+            if let Some(dash) = dashboards.get_mut(ed.dash) {
+                dash.widgets.retain(|w| w.id != ed.cfg.id);
+            }
+            states.remove(&ed.cfg.id);
+            out.push(DashAction::SubsChanged);
+            out.push(DashAction::Changed);
+        }
+    } else if close || !open {
+        dui.editor = None;
+    }
+}
+
+fn script_section(ui: &mut egui::Ui, c: &mut WidgetCfg, tab: &mut ScriptTab) {
+    let count = [&c.on_receive, &c.on_display, &c.on_tap, &c.on_timer].iter().filter(|s| !s.trim().is_empty()).count();
+    let title = if count > 0 { format!("Scripts (JavaScript) \u{2013} {count} set") } else { "Scripts (JavaScript)".to_string() };
+    egui::CollapsingHeader::new(title).id_salt("scripts").default_open(count > 0).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            for (t, name, code) in [
+                (ScriptTab::Receive, "On receive", &c.on_receive),
+                (ScriptTab::Display, "On display", &c.on_display),
+                (ScriptTab::Tap, "On tap / send", &c.on_tap),
+                (ScriptTab::Timer, "On timer", &c.on_timer),
+            ] {
+                let label = if code.trim().is_empty() { name.to_string() } else { format!("{name} \u{25cf}") };
+                ui.selectable_value(tab, t, label);
+            }
+        });
+        let (code, help, example) = match tab {
+            ScriptTab::Receive => (
+                &mut c.on_receive,
+                "Runs for every incoming message. event.payload (text) and event.topic hold it.\n\
+                 Change event.payload to transform the value; set event.preventDefault = true to ignore the message.",
+                "// Celsius in a JSON payload -> Fahrenheit\nvar j = JSON.parse(event.payload);\nevent.payload = (j.temp * 9 / 5 + 32).toFixed(1);",
+            ),
+            ScriptTab::Display => (
+                &mut c.on_display,
+                "Runs after a value arrived; event.payload is the value.\n\
+                 Set event.text to show something else (text and LED widgets) and event.color\n\
+                 (\"#rrggbb\" or red, orange, yellow, green, blue, cyan, gray) to recolor the widget.",
+                "var v = Number(event.payload);\nevent.text = v.toFixed(1) + ' \u{b0}C';\nevent.color = v > 30 ? 'red' : (v < 5 ? 'blue' : 'green');",
+            ),
+            ScriptTab::Tap => (
+                &mut c.on_tap,
+                "Runs before the widget sends event.payload to event.topic (click, toggle, slider, \u{2026}).\n\
+                 Change them, or set event.preventDefault = true to send nothing.",
+                "// Send JSON instead of the bare value\nevent.payload = JSON.stringify({ state: event.payload, at: Date.now() });",
+            ),
+            ScriptTab::Timer => (
+                &mut c.on_timer,
+                "Runs every few seconds while the program is open; event.payload is the current value.\n\
+                 Use app.publish() to send, event.text / event.color to change the display.",
+                "// Heartbeat\napp.publish('explorer/heartbeat', new Date().toISOString(), false, 0);",
+            ),
+        };
+        ui.label(RichText::new(help).size(11.5).weak());
+        if *tab == ScriptTab::Timer {
+            ui.horizontal(|ui| {
+                ui.label("Every");
+                ui.add(egui::DragValue::new(&mut c.timer_secs).range(0.2..=86_400.0).speed(0.5).suffix(" s"));
+            });
+        }
+        ui.add(
+            TextEdit::multiline(code)
+                .code_editor()
+                .desired_rows(7)
+                .desired_width(f32::INFINITY)
+                .hint_text(example),
+        );
+        ui.horizontal(|ui| {
+            if ui.small_button("Insert example").clicked() {
+                if !code.trim().is_empty() {
+                    code.push('\n');
+                }
+                code.push_str(example);
+            }
+            ui.label(
+                RichText::new("event.data keeps values between calls \u{b7} app.publish(topic, payload, retain, qos) \u{b7} app.log(\u{2026}) \u{b7} app.lastPayload(topic)")
+                    .size(11.0)
+                    .weak(),
+            );
+        });
+    });
+}
+
+fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
+    ui.label(label);
+    ui.add(TextEdit::singleline(value).hint_text(hint).desired_width(280.0));
+    ui.end_row();
+}
+
+fn multi_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
+    ui.label(label);
+    ui.add(TextEdit::multiline(value).hint_text(hint).desired_width(280.0).desired_rows(4).code_editor());
+    ui.end_row();
+}
+
+fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
+    ui.label("Type");
+    egui::ComboBox::from_id_salt("ed-kind").selected_text(c.kind.label()).show_ui(ui, |ui| {
+        for k in Kind::ALL {
+            ui.selectable_value(&mut c.kind, k, k.label());
+        }
+    });
+    ui.end_row();
+    text_row(ui, "Title", &mut c.title, "shown at the top of the widget");
+
+    if c.kind.subscribes() {
+        let hint = if c.kind == Kind::Log { "e.g. home/#  (wildcards allowed)" } else { "e.g. home/light/state" };
+        text_row(ui, "State topic", &mut c.sub_topic, hint);
+        text_row(ui, "JSON path", &mut c.json_path, "optional, e.g. sensor.temp or values[0]");
+    }
+    if c.kind.publishes() {
+        let hint = if c.kind.subscribes() { "empty = same as state topic" } else { "e.g. home/doorbell" };
+        text_row(ui, "Command topic", &mut c.pub_topic, hint);
+    }
+    ui.label("QoS");
+    ui.horizontal(|ui| {
+        for q in 0..=2u8 {
+            ui.selectable_value(&mut c.qos, q, q.to_string());
+        }
+        if c.kind.publishes() {
+            ui.checkbox(&mut c.retain, "Retain sent messages");
+        }
+    });
+    ui.end_row();
+
+    match c.kind {
+        Kind::Button => {
+            text_row(ui, "Caption", &mut c.label, "text on the button");
+            text_row(ui, "Payload", &mut c.on_payload, "sent when clicked");
+            ui.label("Momentary");
+            ui.checkbox(&mut c.momentary, "send a second payload on release");
+            ui.end_row();
+            if c.momentary {
+                text_row(ui, "Release payload", &mut c.off_payload, "sent when released");
+            }
+        }
+        Kind::Switch | Kind::Led => {
+            text_row(ui, "On payload", &mut c.on_payload, "ON");
+            text_row(ui, "Off payload", &mut c.off_payload, "OFF");
+            if c.kind == Kind::Led {
+                multi_row(ui, "Value names", &mut c.mapping, "received=shown, e.g.\nON=Running\nOFF=Stopped");
+            }
+        }
+        Kind::Slider => {
+            range_rows(ui, c, true);
+            ui.label("Options");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut c.vertical, "Vertical");
+                ui.checkbox(&mut c.continuous, "Send while dragging");
+            });
+            ui.end_row();
+            display_rows(ui, c);
+            text_row(ui, "Send template", &mut c.pub_template, "{value} or e.g. {\"brightness\":{value}}");
+        }
+        Kind::Text => {
+            display_rows(ui, c);
+            multi_row(ui, "Value names", &mut c.mapping, "received=shown, e.g.\n1=Open\n0=Closed");
+            ui.label("Font size");
+            ui.add(egui::DragValue::new(&mut c.font_size).range(8.0..=120.0));
+            ui.end_row();
+        }
+        Kind::Gauge | Kind::Thermometer => {
+            range_rows(ui, c, false);
+            display_rows(ui, c);
+            ui.label("Tick marks");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut c.ticks).range(0..=20).prefix("divisions "));
+                ui.add_enabled(c.ticks > 0, egui::DragValue::new(&mut c.minor_ticks).range(0..=9).prefix("minor "));
+                ui.label(RichText::new("0 = none").weak());
+            });
+            ui.end_row();
+            ui.label("Colors");
+            ui.checkbox(&mut c.gradient, "Cold \u{2192} hot (blue to red along the range)");
+            ui.end_row();
+        }
+        Kind::Progress => {
+            range_rows(ui, c, false);
+            display_rows(ui, c);
+        }
+        Kind::Meter | Kind::Digital | Kind::BarMeter => {
+            if c.kind != Kind::Digital {
+                range_rows(ui, c, false);
+            }
+            text_row(ui, "Unit", &mut c.unit, "V, A, W, Hz \u{2026}");
+            ui.label("Number");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut c.decimals).range(-1..=8).prefix("decimals "));
+                ui.checkbox(&mut c.si_prefix, "Auto prefix (mA, kW \u{2026})");
+            });
+            ui.end_row();
+            multi_row(
+                ui,
+                "Zones",
+                &mut c.zones,
+                "from..to=color, one per line, e.g.\n..11.5=red\n11.5..12.2=yellow\n12.2..14.4=green\n14.4..=red",
+            );
+            match c.kind {
+                Kind::Meter => {
+                    ui.label("Scale");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut c.ticks).range(1..=20).prefix("divisions "));
+                        ui.add(egui::DragValue::new(&mut c.minor_ticks).range(0..=9).prefix("minor "));
+                    });
+                    ui.end_row();
+                }
+                Kind::Digital => {
+                    ui.label("Extras");
+                    ui.checkbox(&mut c.show_minmax, "Show min / max since start");
+                    ui.end_row();
+                }
+                _ => {
+                    ui.label("Bar");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut c.segments).range(4..=60).prefix("segments "));
+                        ui.checkbox(&mut c.vertical, "Vertical");
+                        ui.checkbox(&mut c.peak_hold, "Peak hold");
+                    });
+                    ui.end_row();
+                }
+            }
+        }
+        Kind::Chart => {
+            ui.label("Y axis");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut c.min).prefix("min ").speed(0.5));
+                ui.add(egui::DragValue::new(&mut c.max).prefix("max ").speed(0.5));
+                ui.label(RichText::new("equal = automatic").weak());
+            });
+            ui.end_row();
+            ui.label("Points kept");
+            ui.add(egui::DragValue::new(&mut c.history).range(2..=5000));
+            ui.end_row();
+            display_rows(ui, c);
+        }
+        Kind::Log => {
+            ui.label("Lines kept");
+            ui.add(egui::DragValue::new(&mut c.history).range(2..=2000));
+            ui.end_row();
+        }
+        Kind::TextInput => {
+            text_row(ui, "Send template", &mut c.pub_template, "{value} or e.g. {\"text\":\"{value}\"}");
+        }
+        Kind::Combo | Kind::Radio => {
+            multi_row(ui, "Choices", &mut c.options, "label=payload, one per line\nLow=1\nHigh=2");
+        }
+        Kind::Color => {
+            ui.label("Color format");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut c.color_format, ColorFormat::Hex, "#rrggbb");
+                ui.selectable_value(&mut c.color_format, ColorFormat::Rgb, "r,g,b");
+                ui.selectable_value(&mut c.color_format, ColorFormat::Json, "JSON");
+            });
+            ui.end_row();
+            text_row(ui, "Send template", &mut c.pub_template, "{value}");
+        }
+    }
+
+    ui.label("Size (cells)");
+    ui.horizontal(|ui| {
+        ui.add(egui::DragValue::new(&mut c.w).range(1..=16).prefix("w "));
+        ui.label("\u{d7}");
+        ui.add(egui::DragValue::new(&mut c.h).range(1..=24).prefix("h "));
+    });
+    ui.end_row();
+    let color_unused = matches!(c.kind, Kind::Log | Kind::Meter | Kind::BarMeter)
+        || (c.gradient && matches!(c.kind, Kind::Gauge | Kind::Thermometer));
+    if !color_unused {
+        ui.label("Color");
+        egui::color_picker::color_edit_button_srgb(ui, &mut c.color);
+        ui.end_row();
+    }
+}
+
+fn range_rows(ui: &mut egui::Ui, c: &mut WidgetCfg, with_step: bool) {
+    ui.label("Range");
+    ui.horizontal(|ui| {
+        ui.add(egui::DragValue::new(&mut c.min).prefix("min ").speed(0.5));
+        ui.add(egui::DragValue::new(&mut c.max).prefix("max ").speed(0.5));
+        if with_step {
+            ui.add(egui::DragValue::new(&mut c.step).prefix("step ").speed(0.1).range(0.0..=f64::MAX));
+        }
+    });
+    ui.end_row();
+}
+
+fn display_rows(ui: &mut egui::Ui, c: &mut WidgetCfg) {
+    text_row(ui, "Display format", &mut c.format, "{value}, e.g. {value} \u{b0}C");
+    ui.label("Decimals");
+    ui.horizontal(|ui| {
+        ui.add(egui::DragValue::new(&mut c.decimals).range(-1..=8));
+        ui.label(RichText::new("-1 = as received").weak());
+    });
+    ui.end_row();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zones() {
+        let z = parse_zones("..11.5=red\n11.5..12.2=yellow\n12.2..14.4 = green\n14.4..=#0000ff\nnonsense");
+        assert_eq!(z.len(), 4);
+        assert_eq!(zone_at(&z, 10.0), named_color("red"));
+        assert_eq!(zone_at(&z, 12.0), named_color("yellow"));
+        assert_eq!(zone_at(&z, 13.0), named_color("green"));
+        assert_eq!(zone_at(&z, 20.0), Some(Color32::from_rgb(0, 0, 255)));
+    }
+
+    #[test]
+    fn measures() {
+        let mut c = WidgetCfg::new(Kind::Digital, 1);
+        c.unit = "A".into();
+        c.decimals = -1;
+        c.si_prefix = true;
+        assert_eq!(measure_text(&c, 0.0123), ("12.30".into(), "mA".into()));
+        assert_eq!(measure_text(&c, 1530.0), ("1.530".into(), "kA".into()));
+        c.si_prefix = false;
+        c.decimals = 2;
+        assert_eq!(measure_string(&c, 12.346), "12.35 A");
+    }
+
+    #[test]
+    fn seven_segments() {
+        assert_eq!(seven_seg_mask('8'), 0x7f);
+        assert_eq!(seven_seg_mask('1'), 0b110);
+        assert_eq!(seven_seg_mask('?'), 0);
+    }
+}

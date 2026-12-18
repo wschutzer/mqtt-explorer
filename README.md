@@ -1,0 +1,184 @@
+# MQTT Explorer (Rust)
+
+A native Linux GUI for MQTT, rewritten in Rust from the earlier `mqtt_explorer.py` (Tkinter).
+It is a single binary with no Python, no GTK, and no web runtime.
+
+* **Explorer tab:** the original layout.
+  * Broker bar.
+  * Subscriptions.
+  * A topic tree with last value, message count and time. You can filter it.
+  * A Details pane: pretty-printed JSON, history, copy, "clear retained", "add to dashboard".
+  * A Live log with pause, auto-scroll and filter.
+  * A publish bar (Ctrl+Enter publishes).
+* **Dashboard tab:** panels of widgets bound to MQTT topics, laid out on a configurable grid.
+  It works like *IoT MQTT Panel* or *MQTT Dash* on Android. You can have several dashboards.
+  They can be exported and imported as JSON.
+
+## Widgets
+
+| Widget | Listens to | Sends |
+|---|---|---|
+| Push button | – | a payload on click. In momentary mode it sends one payload on press and another on release. |
+| Switch | the state topic (shows ON/OFF) | the on or off payload |
+| Slider (scale) | a number | the value (horizontal or vertical, min/max/step). It sends on release, or continuously while dragging. |
+| Text / value | anything | – (format template like `{value} °C`, decimals, value names `1=Open`) |
+| Gauge | a number | – (240° arc, min/max; optional numbered tick marks with minor ticks; optional cold→hot colors from blue to red) |
+| Thermometer | a number | – (tube with a colored column and a scale; defaults to −10…40 °C with cold→hot colors) |
+| Analog meter (V/A) | a number | – (moving-coil panel meter: cream dial, unit on the face, smoothly moving needle, colored zone bands) |
+| Digital readout (LCD) | a number | – (7-segment multimeter display; optional min/max since start) |
+| LED bar meter | a number | – (green/yellow/red segments, horizontal or vertical, 3-second peak hold) |
+| Progress bar | a number | – |
+| LED indicator | on/off payloads | – |
+| Text input | – | the typed text (through a template) |
+| Combo box | the current choice | the payload of the chosen `label=payload` entry |
+| Multi-choice buttons | the current choice | the payload of the clicked button |
+| Color picker | `#rrggbb`, `r,g,b` or `{"r":..}` | the color in the chosen format |
+| Line chart | numbers | – (keeps N points, auto or fixed Y axis) |
+| Message log | any topic, wildcards allowed | – |
+
+Every widget has these settings:
+
+* **State topic.** Wildcards are allowed.
+* **JSON path.** Picks a value out of a JSON payload, for example `sensor.temp` or `values[0].v`.
+* **Command topic.** If empty, the widget sends to the state topic.
+* QoS, retain, color, and size in grid cells.
+
+The three measuring widgets (analog meter, LCD, LED bar) have a **unit** (V, A, W…).
+Optional **auto prefix** shows 0.0123 A as 12.3 mA and 1530 W as 1.53 kW.
+**Zones** color ranges of values, one per line, for example a 12 V battery:
+
+```
+..11.5=red
+11.5..12.2=yellow
+12.2..14.4=green
+14.4..=red
+```
+
+Colors can be red, orange, yellow, green, blue, cyan, gray or `#rrggbb`.
+
+A send template such as `{"brightness":{value}}` wraps the value before it is sent.
+The dashboard subscribes to widget topics automatically, in addition to your own subscriptions.
+
+**Editing a dashboard:** click **Edit layout**.
+
+* **Add widget** places a new widget in the first free cell.
+* Drag a card to move it. Drag its bottom-right corner to resize it.
+* Use the ✏ ⧉ 🗑 buttons to edit, duplicate or delete a card. Double-clicking a card also edits it.
+* Set the number of columns and the row height in the toolbar.
+
+On an empty dashboard, **Add example widgets** creates a demo on `demo/…` topics. To try it out:
+
+```sh
+../pub demo/temperature 21.5      # gauge, text, chart
+../pub demo/light ON              # LED (the switch also sends here)
+```
+
+## Scripts (JavaScript)
+
+Like MQTT Dash, every widget can have small JavaScript programs.
+Find them under **Scripts** in the widget editor; the **Insert example** button gives a starting point.
+They run in the embedded QuickJS engine, sandboxed: no file or network access, a memory limit, and 250 ms per run.
+
+| Event | When | `event.payload` | What the script can do |
+|---|---|---|---|
+| On receive | every incoming message | the message (text); `event.topic` | change `event.payload` to transform it; `event.preventDefault = true` ignores the message |
+| On display | after a value arrived | the current value | set `event.text` (text and LED widgets) and/or `event.color` (`"#rrggbb"` or a color name) |
+| On tap / send | before the widget publishes | what would be sent; `event.topic` | change payload or topic; `event.preventDefault = true` sends nothing |
+| On timer | every N seconds | the current value | anything below, e.g. publish a heartbeat |
+
+These work in all four events:
+
+* `event.data` is an object kept between calls, per widget.
+* `app.publish(topic, payload, retain, qos)` sends. Objects are sent as JSON.
+* `app.log(...)` writes to the status bar and the Live log.
+* `app.lastPayload(topic)` returns the latest payload received on any topic, or `null`.
+
+Examples:
+
+```js
+// On receive: Celsius in a JSON payload -> Fahrenheit
+var j = JSON.parse(event.payload);
+event.payload = (j.temp * 9 / 5 + 32).toFixed(1);
+
+// On display: color by value
+var v = Number(event.payload);
+event.color = v > 30 ? 'red' : (v < 5 ? 'blue' : 'green');
+
+// On timer (every 1 s): power from two other topics
+var w = Number(app.lastPayload('power/volts')) * Number(app.lastPayload('power/amps'));
+if (!isNaN(w)) app.publish('power/watts', w.toFixed(1));
+```
+
+A widget whose script fails shows "⚠ script error"; hover over it for the message.
+Timers run while the program is open.
+Some desktops pause programs whose window is minimized, which also pauses their timers.
+
+## Sharing dashboards over MQTT
+
+**Share via MQTT…** publishes the current dashboard to a topic as JSON: layout, widgets and their scripts.
+The default topic is `mqtt-explorer/dashboard/<name>`, retained by default.
+**Remove shared copy** clears it from the broker.
+
+On another terminal, **Load from MQTT…** subscribes to a filter (default `mqtt-explorer/dashboard/#`) and lists the dashboards it finds.
+
+* **Add** loads one as a new dashboard.
+* With **Follow** ticked, the dashboard replaces itself whenever a new version is published on its topic.
+* Dashboards that contain scripts are marked. Scripts can publish to any topic, so only load dashboards from sources you trust.
+
+## Build and install
+
+You need Rust (https://rustup.rs) and a C compiler (`build-essential`).
+No `-dev` packages are needed: OpenGL/EGL, X11 and Wayland libraries are loaded at run time.
+
+```sh
+./install.sh             # builds, installs to ~/.local/bin and adds a menu entry
+./install.sh --uninstall
+sudo ./install.sh --system   # /usr/local instead
+```
+
+Or build by hand with `cargo build --release`. The binary is `target/release/mqtt-explorer`.
+
+On a Raspberry Pi 3 the first build takes a long time and needs swap; `install.sh` limits it to 2 jobs.
+
+### Portability
+
+The binary depends only on glibc. Everything else is loaded at run time if present:
+
+* `libGL`/`libEGL` (Mesa)
+* `libX11`/`libxkbcommon` or `libwayland-client`
+
+It therefore runs on Debian/Raspberry Pi OS, Ubuntu, Fedora, Arch, openSUSE and others, under X11 or Wayland.
+A binary runs on distributions whose glibc is the same as or newer than the build machine's.
+Build on the oldest distribution you want to support, or build on each one.
+To build for x86-64, run the same commands on an x86-64 machine.
+
+## Settings
+
+The settings file is `~/.config/mqtt-explorer/config.json`. It holds connection, subscriptions and dashboards.
+On first start, the settings of the Python version (`~/.config/mqtt_explorer.json`) are imported.
+
+* The password is stored only if **Remember** is ticked. The file is created with mode 0600.
+* TLS checks the server against the system CA certificates. For a broker with a self-generated certificate, tick **Accept self-signed**, which appears when TLS is on. The traffic is still encrypted, but the server's identity is not checked, so use this only on a network you trust.
+* Ctrl + / Ctrl − zooms the interface. The zoom level is saved.
+
+## Limits
+
+These limits keep memory use low on small boards:
+
+* 5000 topics
+* 25 history entries per topic
+* 100 kB stored per payload
+* 2000 live-log lines
+
+Messages are processed in batches. If the GUI falls behind, extra messages are dropped and counted in the status bar.
+
+## License
+
+Copyright (C) 2026 the MQTT Explorer authors.
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version. See [LICENSE](LICENSE).
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
+even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
