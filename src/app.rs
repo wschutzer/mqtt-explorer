@@ -102,6 +102,10 @@ impl App {
         if warning.is_none() && cfg.dashboards.iter().any(|d| !d.widgets.is_empty()) {
             let _ = dashboard::save_snapshot(&cfg.dashboards, "Start of session", true);
         }
+        crate::theme::apply(&cc.egui_ctx);
+        if !cfg.separate_windows {
+            cc.egui_ctx.set_embed_viewports(true);
+        }
         let (link, rx) = Link::new(cc.egui_ctx.clone());
         if cfg.zoom > 0.3 && cfg.zoom < 4.0 {
             cc.egui_ctx.set_zoom_factor(cfg.zoom);
@@ -449,12 +453,10 @@ impl App {
                     });
             } else {
                 let mut open = true;
-                egui::Window::new(title)
-                    .id(egui::Id::new(("popup", pp.seq)))
+                crate::popwin::Win::new(("popup", pp.seq), title)
+                    .size(cols * 170.0 + 24.0, height + 34.0)
+                    .fixed_height()
                     .open(&mut open)
-                    .resizable(true)
-                    .collapsible(true)
-                    .default_size([(cols * 170.0).min(ctx.screen_rect().width() * 0.9), (height + 10.0).min(ctx.screen_rect().height() * 0.8)])
                     .show(ctx, |ui| dashboard::show_popup(ui, &mut pp.dash, &mut self.states, &mut actions));
                 if !open {
                     close.push(i);
@@ -722,7 +724,7 @@ impl App {
             let d = &self.cfg.dashboards[idx];
             (d.name.clone(), d.widgets.iter().filter(|w| w.has_scripts()).count())
         };
-        egui::Window::new("Share dashboard via MQTT").open(&mut open).collapsible(false).default_width(460.0).show(ctx, |ui| {
+        crate::popwin::Win::new("Share dashboard via MQTT", "Share dashboard via MQTT").size(460.0, 400.0).open(&mut open).show(ctx, |ui| {
             ui.label(format!("Publishes \u{201c}{name}\u{201d} (layout, widgets and their scripts) as JSON."));
             ui.label("Other terminals load it with \u{201c}Load from MQTT\u{2026}\u{201d} and can follow later changes.");
             ui.add_space(6.0);
@@ -785,7 +787,7 @@ impl App {
         let mut open = true;
         let mut add: Option<String> = None;
         let mut refilter = false;
-        egui::Window::new("Load dashboard from MQTT").open(&mut open).collapsible(false).default_width(520.0).show(ctx, |ui| {
+        crate::popwin::Win::new("Load dashboard from MQTT", "Load dashboard from MQTT").size(520.0, 400.0).open(&mut open).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Topic filter");
                 let r = ui.add(TextEdit::singleline(&mut self.load_filter).desired_width(300.0));
@@ -1021,6 +1023,18 @@ impl App {
                         ui.label("Theme");
                         egui::widgets::global_theme_preference_buttons(ui);
                     });
+                    if ui
+                        .checkbox(&mut self.cfg.separate_windows, "Open pop-ups as separate windows")
+                        .on_hover_text(
+                            "The widget editor, dialogs, large videos and pop-up dashboards get windows of their own,\n\
+                             which can be moved anywhere on the desktop. Each one costs a little memory and drawing time;\n\
+                             without this they open inside the main window.",
+                        )
+                        .changed()
+                    {
+                        ui.ctx().set_embed_viewports(!self.cfg.separate_windows);
+                        self.dirty = true;
+                    }
                     ui.horizontal(|ui| {
                         ui.label("Animations");
                         for (key, name, tip) in [

@@ -348,11 +348,10 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
         let title = if cfg.title.trim().is_empty() { "Video".to_string() } else { cfg.title.clone() };
         let tex = vs.tex.clone();
         let mut big_rect = None;
-        egui::Window::new(title)
-            .id(Id::new(("video-big", cfg.id)))
+        crate::popwin::Win::new(("video-big", cfg.id), title)
+            .size(800.0, 470.0)
+            .fixed_height()
             .open(&mut open)
-            .resizable(true)
-            .default_size([800.0, 470.0])
             .show(ui.ctx(), |ui| {
                 let (r, _) = ui.allocate_exact_size(ui.available_size().max(vec2(160.0, 90.0)), Sense::hover());
                 ui.painter().rect_filled(r, 0.0, Color32::BLACK);

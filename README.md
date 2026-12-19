@@ -286,6 +286,8 @@ On first start, the settings of the Python version (`~/.config/mqtt_explorer.jso
   * Every redraw costs CPU twice: the program draws the frame on the GPU, and on a Raspberry Pi 3 the desktop's software compositor then copies the whole window.
   * Measured on a Pi 3 with three spinning meter discs: Smooth uses about one core, Economy about a third, and Off nothing between messages.
   * The program only redraws when something changed. Incoming messages refresh the window at most 20 (Economy: 10) times a second, and animations stop while a widget is scrolled out of view or the window is minimized.
+* **Open pop-ups as separate windows** (Appearance, on by default): the widget editor, dialogs, large videos and pop-up dashboards open as desktop windows of their own, which can be moved anywhere, even to another screen. Each one costs a little memory and drawing time; untick it to keep them inside the main window.
+* **Theme**: dark, light or following the system. The look (the Inter font, layered surfaces, soft corners, one accent color) is modeled on the [Rerun viewer](https://rerun.io), another egui program, so it costs no more to draw than egui's plain look.
 * The password is stored only if **Remember password** is ticked. The file is created with mode 0600.
 * TLS checks the server against the system CA certificates. For a broker with a self-generated certificate, tick **Accept self-signed certificate**, which appears when TLS is on. The traffic is still encrypted, but the server's identity is not checked, so use this only on a network you trust.
 * Ctrl + / Ctrl − zooms the interface. The zoom level is saved.
@@ -312,3 +314,6 @@ License, or (at your option) any later version. See [LICENSE](LICENSE).
 
 This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
 even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+The program includes the [Inter](https://github.com/rsms/inter) font by The Inter Project Authors,
+under the SIL Open Font License 1.1 ([assets/fonts/Inter-LICENSE.txt](assets/fonts/Inter-LICENSE.txt)).

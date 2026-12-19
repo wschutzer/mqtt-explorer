@@ -8,6 +8,8 @@
 
 mod app;
 mod camera;
+mod popwin;
+mod theme;
 mod config;
 mod dashboard;
 mod mqtt;
@@ -65,6 +67,10 @@ fn main() -> eframe::Result<()> {
             .with_app_id("mqtt-explorer")
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([760.0, 440.0]),
+        // With vsync, a buffer swap on Wayland waits for the compositor's
+        // go-ahead, which a pop-up window that is not on screen yet never
+        // gets: the whole app would hang. Frames are drawn on demand anyway.
+        vsync: false,
         ..Default::default()
     };
     eframe::run_native("MQTT Explorer", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))

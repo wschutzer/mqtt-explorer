@@ -207,7 +207,7 @@ pub(super) fn snapshots_window(
     let mut restore: Option<PathBuf> = None;
     let mut delete: Option<PathBuf> = None;
     let mut refresh = false;
-    egui::Window::new("Snapshots").open(&mut open).collapsible(false).resizable(true).default_width(460.0).show(ctx, |ui| {
+    crate::popwin::Win::new("snapshots", "Snapshots").size(500.0, 480.0).open(&mut open).show(ctx, |ui| {
         ui.label(RichText::new("A snapshot keeps all dashboards and their widgets. Restoring one replaces the current dashboards (a snapshot of them is taken first, so it can be undone).").size(11.5).weak());
         ui.horizontal(|ui| {
             ui.add(TextEdit::singleline(&mut dui.snap_name).hint_text("name, e.g. Before the new layout").desired_width(260.0));

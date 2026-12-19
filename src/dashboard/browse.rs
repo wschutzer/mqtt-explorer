@@ -98,12 +98,13 @@ fn window_inner(ctx: &egui::Context, url: &mut String, b: &mut Browser) {
         b.last_pass = pass;
         poll(b);
         let mut open = true;
-        egui::Window::new("Find camera streams")
-            .id(Id::new("camera-browser"))
+        crate::popwin::Win::new("camera-browser", "Find camera streams")
+            .size(700.0, 560.0)
+            .fixed_height()
             .open(&mut open)
-            .default_width(640.0)
-            .resizable(true)
-            .show(ctx, |ui| body(ui, b, url, now));
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| body(ui, b, url, now));
+            });
         if !open {
             b.open = false;
             b.preview = None;

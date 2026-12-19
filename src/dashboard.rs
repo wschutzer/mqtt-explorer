@@ -1719,10 +1719,9 @@ fn toolbar(
 
     if dui.import_open {
         let mut open = true;
-        egui::Window::new("Import dashboard")
+        crate::popwin::Win::new("import-dashboard", "Import dashboard")
+            .size(520.0, 440.0)
             .open(&mut open)
-            .collapsible(false)
-            .default_width(480.0)
             .show(ui.ctx(), |ui| {
                 ui.label("Paste the JSON of an exported dashboard:");
                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
@@ -2025,8 +2024,7 @@ fn grid(
             if !w.kind.frameless() || dui.edit_mode {
                 let fill = scheme_card.map(|c| c.gamma_multiply(opacity)).or_else(|| {
                     (opacity < 1.0).then(|| {
-                        let v = ui.visuals();
-                        (if v.dark_mode { v.faint_bg_color.gamma_multiply(1.6) } else { v.extreme_bg_color }).gamma_multiply(opacity)
+                        crate::theme::card_fill(ui.visuals()).gamma_multiply(opacity)
                     })
                 });
                 card(ui, rect, dragging_this, fill);
@@ -2056,7 +2054,7 @@ fn grid(
                 if resp.hovered() {
                     ui.painter().rect_stroke(
                         rect,
-                        CornerRadius::same(8),
+                        CornerRadius::same(crate::theme::CARD_RADIUS),
                         Stroke::new(2.0_f32, ui.visuals().selection.stroke.color),
                         StrokeKind::Inside,
                     );
@@ -2150,8 +2148,8 @@ fn grid(
                 let color = ui.visuals().selection.stroke.color;
                 for (_, t) in &moves {
                     let ghost = free_rect(t.0, t.1, t.2, t.3);
-                    ui.painter().rect_filled(ghost, CornerRadius::same(8), color.gamma_multiply(0.15));
-                    ui.painter().rect_stroke(ghost, CornerRadius::same(8), Stroke::new(2.0_f32, color), StrokeKind::Inside);
+                    ui.painter().rect_filled(ghost, CornerRadius::same(crate::theme::CARD_RADIUS), color.gamma_multiply(0.15));
+                    ui.painter().rect_stroke(ghost, CornerRadius::same(crate::theme::CARD_RADIUS), Stroke::new(2.0_f32, color), StrokeKind::Inside);
                 }
                 if released {
                     for (m, t) in moves {
@@ -2214,8 +2212,8 @@ fn grid(
                 let color = if ok { ui.visuals().selection.stroke.color } else { ui.visuals().error_fg_color };
                 for (_, t) in &moved {
                     let ghost = cell(t.0, t.1, t.2, t.3);
-                    ui.painter().rect_filled(ghost, CornerRadius::same(8), color.gamma_multiply(0.15));
-                    ui.painter().rect_stroke(ghost, CornerRadius::same(8), Stroke::new(2.0_f32, color), StrokeKind::Inside);
+                    ui.painter().rect_filled(ghost, CornerRadius::same(crate::theme::CARD_RADIUS), color.gamma_multiply(0.15));
+                    ui.painter().rect_stroke(ghost, CornerRadius::same(crate::theme::CARD_RADIUS), Stroke::new(2.0_f32, color), StrokeKind::Inside);
                 }
                 if released {
                     if ok && target != (w.col, w.row, w.w, w.h) {
@@ -2269,14 +2267,15 @@ fn grid(
 
 fn card(ui: &egui::Ui, rect: Rect, highlight: bool, scheme_fill: Option<Color32>) {
     let v = ui.visuals();
-    let fill = scheme_fill.unwrap_or(if v.dark_mode { v.faint_bg_color.gamma_multiply(1.6) } else { v.extreme_bg_color });
-    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-    let stroke = if highlight {
-        Stroke::new(1.0_f32, v.selection.stroke.color)
-    } else {
-        v.widgets.noninteractive.bg_stroke
-    };
-    ui.painter().rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+    let fill = scheme_fill.unwrap_or_else(|| crate::theme::card_fill(v));
+    let radius = CornerRadius::same(crate::theme::CARD_RADIUS);
+    if let Some(sh) = crate::theme::card_shadow(v).filter(|_| fill.a() == 255) {
+        ui.painter().add(sh.as_shape(rect, radius));
+    }
+    ui.painter().rect_filled(rect, radius, fill);
+    if highlight {
+        ui.painter().rect_stroke(rect, radius, Stroke::new(1.5_f32, v.selection.stroke.color), StrokeKind::Inside);
+    }
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -2307,7 +2306,7 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
     }
     let title = st.b_title.as_deref().unwrap_or(&cfg.title);
     if !title.is_empty() {
-        ui.add(Label::new(RichText::new(title).size(13.0).color(ui.visuals().weak_text_color())).truncate());
+        ui.add(Label::new(RichText::new(title).font(crate::theme::semibold(12.5)).color(ui.visuals().weak_text_color())).truncate());
     }
     if let Some(err) = &st.script_error {
         ui.add(Label::new(RichText::new("\u{26a0} script error").size(11.0).color(ui.visuals().error_fg_color)))
@@ -4107,15 +4106,15 @@ pub fn editor_window(ctx: &egui::Context, dui: &mut DashUi, dashboards: &mut [Da
     let mut close = false;
     let mut delete = false;
     let title = if ed.is_new { "Add widget" } else { "Edit widget" };
-    egui::Window::new(title)
-        .id(Id::new("widget-editor"))
+    crate::popwin::Win::new("widget-editor", title)
+        .size(560.0, 640.0)
         .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .default_width(460.0)
         .show(ctx, |ui| {
             let c = &mut ed.cfg;
-            egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() * 0.7).show(ui, |ui| {
+            // In a window of its own the fields scroll and the buttons stay
+            // at the bottom.
+            let max_h = if crate::popwin::in_own_window(ui) { (ui.available_height() - 72.0).max(120.0) } else { ui.ctx().screen_rect().height() * 0.7 };
+            egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
                 egui::Grid::new("widget-editor-grid").num_columns(2).spacing([12.0, 6.0]).striped(false).show(ui, |ui| {
                     editor_fields(ui, c);
                 });
