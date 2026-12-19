@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 mod chart;
 mod display;
 mod manage;
+mod video;
+pub use video::{sweep as video_sweep, without_secrets};
 pub use manage::save_snapshot;
 pub use chart::{clear as clear_history, ensure_loaded as ensure_history, save_dirty as save_history};
 mod inputs;
@@ -70,10 +72,11 @@ pub enum Kind {
     Panel,
     Markdown,
     Code,
+    Video,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 42] = [
+    pub const ALL: [Kind; 43] = [
         Kind::Button,
         Kind::Switch,
         Kind::Checkbox,
@@ -114,6 +117,7 @@ impl Kind {
         Kind::Timeline,
         Kind::Markdown,
         Kind::Code,
+        Kind::Video,
         Kind::Panel,
         Kind::Divider,
     ];
@@ -149,7 +153,7 @@ impl Kind {
             Kind::Text | Kind::Led | Kind::Alarm | Kind::Status | Kind::Badge | Kind::Shape | Kind::Spinner | Kind::Clock => {
                 "Indicators"
             }
-            Kind::Chart | Kind::Log | Kind::Table | Kind::Timeline | Kind::Image | Kind::Qr | Kind::Markdown => "Data and media",
+            Kind::Chart | Kind::Log | Kind::Table | Kind::Timeline | Kind::Image | Kind::Qr | Kind::Markdown | Kind::Video => "Data and media",
             Kind::Panel | Kind::Divider => "Layout",
         }
     }
@@ -205,6 +209,7 @@ impl Kind {
             Kind::Panel => "Panel / heading",
             Kind::Markdown => "Markdown text",
             Kind::Code => "Code editor (JSON)",
+            Kind::Video => "Video stream (RTSP camera)",
         }
     }
 
@@ -231,7 +236,7 @@ impl Kind {
     }
 
     pub fn subscribes(self) -> bool {
-        !matches!(self, Kind::Button | Kind::TextInput | Kind::Joystick | Kind::Clock | Kind::Divider)
+        !matches!(self, Kind::Button | Kind::TextInput | Kind::Joystick | Kind::Clock | Kind::Divider | Kind::Video)
     }
 
     fn default_size(self) -> (u32, u32) {
@@ -239,7 +244,7 @@ impl Kind {
             Kind::Chart | Kind::Log | Kind::Energy => (2, 2),
             Kind::Gauge | Kind::Thermometer | Kind::Meter => (1, 2),
             Kind::Radio | Kind::TextInput | Kind::Light | Kind::Range => (2, 1),
-            Kind::Joystick | Kind::Image | Kind::Markdown | Kind::Qr => (2, 2),
+            Kind::Joystick | Kind::Image | Kind::Markdown | Kind::Qr | Kind::Video => (2, 2),
             Kind::Clock | Kind::Alarm | Kind::Status | Kind::Panel | Kind::Divider => (2, 1),
             Kind::Table | Kind::Code => (3, 2),
             Kind::Timeline => (2, 3),
@@ -350,6 +355,13 @@ pub struct WidgetCfg {
     pub int_scale: bool,
     /// Thermometer: lying down, bulb on the left.
     pub horizontal: bool,
+    /// Video: stream URL, RTSP over UDP instead of TCP, frames per second,
+    /// fill (crop) instead of fit, try the hardware H.264 decoder.
+    pub video_url: String,
+    pub video_udp: bool,
+    pub video_fps: u32,
+    pub video_fill: bool,
+    pub video_hw: bool,
     /// Color the value from blue (low) to red (high) instead of one color.
     pub gradient: bool,
     /// Measuring widgets: unit shown after the value (V, A, W ...).
@@ -525,6 +537,11 @@ impl Default for WidgetCfg {
             ticks: 5,
             int_scale: true,
             horizontal: false,
+            video_url: String::new(),
+            video_udp: false,
+            video_fps: 10,
+            video_fill: false,
+            video_hw: false,
             minor_ticks: 4,
             gradient: false,
             unit: String::new(),
@@ -709,6 +726,7 @@ impl WidgetCfg {
                 c.text = "## Notes\n\nLast reading: **{value}**\n\n- one\n- two".into();
             }
             Kind::Code => c.title = "Configuration".into(),
+            Kind::Video => c.title = "Camera".into(),
             Kind::Date => c.title = "Date".into(),
             Kind::Time => c.title = "Alarm time".into(),
             Kind::Light => {
@@ -967,6 +985,9 @@ pub struct WState {
     joy_last: f64,
     /// Whole last message (alarm / spinner rules with a path, bindings).
     pub raw: Option<String>,
+    /// Video: the running stream and its picture; a URL set by a script.
+    pub video: Option<video::VideoState>,
+    pub url_override: Option<String>,
     /// Set by bindings or by scripts (`widgets.x.visible = false`).
     pub b_visible: Option<bool>,
     pub b_disabled: Option<bool>,
@@ -1631,7 +1652,9 @@ fn toolbar(
         }
         ui.separator();
         if ui.button("Export").on_hover_text("Copy this dashboard as JSON to the clipboard").clicked() {
-            if let Ok(json) = serde_json::to_string_pretty(&dashboards[*current]) {
+            let mut d = dashboards[*current].clone();
+            without_secrets(&mut d.widgets);
+            if let Ok(json) = serde_json::to_string_pretty(&d) {
                 ui.ctx().copy_text(json);
                 out.push(DashAction::Info("Dashboard copied to the clipboard as JSON".into()));
             }
@@ -2291,6 +2314,7 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
         Kind::Badge => display::badge(ui, cfg, st, accent),
         Kind::Shape => display::shape(ui, cfg, st, accent),
         Kind::Image => display::image_view(ui, cfg, st),
+        Kind::Video => video::show(ui, cfg, st, now),
         Kind::Qr => display::qr(ui, cfg, st),
         Kind::Table => display::table(ui, cfg, st),
         Kind::Timeline => display::timeline(ui, cfg, st, accent),
@@ -4369,6 +4393,7 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
         | Kind::Panel
         | Kind::Markdown
         | Kind::Code => display::editor_rows(ui, c),
+        Kind::Video => video::editor_rows(ui, c),
         Kind::Button => {
             text_row(ui, "Caption", &mut c.label, "text on the button");
             inputs::icon_row(ui, &mut c.icon);

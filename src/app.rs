@@ -366,6 +366,7 @@ impl App {
                     "disabled" => st.b_disabled = Some(truthy),
                     "title" => st.b_title = text.clone(),
                     "text" => st.disp_text = text.clone(),
+                    "url" => st.url_override = text.clone(),
                     "color" => st.disp_color = text.as_deref().and_then(named_color),
                     "value" => deliver(Some(e), w, st, w.sub_topic.trim(), text.clone().unwrap_or_default().as_bytes(), now()),
                     _ => {}
@@ -756,6 +757,7 @@ impl App {
             let mut d = self.cfg.dashboards[idx].clone();
             d.source_topic.clear();
             d.follow = false;
+            dashboard::without_secrets(&mut d.widgets);
             let doc = serde_json::json!({ "mqtt_explorer_dashboard": 1, "dashboard": d });
             let payload = serde_json::to_vec(&doc).unwrap_or_default();
             if self.publish(&topic, &payload, 1, self.share_retain) {
@@ -1649,6 +1651,7 @@ impl eframe::App for App {
         dashboard::editor_window(ctx, &mut self.dui, &mut self.cfg.dashboards, &mut self.states, &mut actions);
         self.handle_actions(actions);
         self.show_popups(ctx, false);
+        dashboard::video_sweep(&mut self.states, now());
         self.flush_pending(ctx);
         self.script_effects(ctx);
         self.flush_script_actions();

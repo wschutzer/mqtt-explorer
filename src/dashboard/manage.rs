@@ -9,6 +9,8 @@ use std::path::PathBuf;
 
 /// Widgets as clipboard text.
 pub(super) fn widgets_json(widgets: &[WidgetCfg]) -> String {
+    let mut widgets = widgets.to_vec();
+    super::without_secrets(&mut widgets);
     let v = serde_json::json!({ "mqtt_explorer_widgets": 1, "widgets": widgets });
     serde_json::to_string_pretty(&v).unwrap_or_default()
 }

@@ -19,6 +19,7 @@ egui_commonmark = { version = "0.21", default-features = false, features = ["pul
 qrcode = { version = "0.14", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 base64 = "0.22"
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

@@ -1373,6 +1373,7 @@ dependencies = [
  "egui_commonmark",
  "egui_extras",
  "image",
+ "libc",
  "qrcode",
  "rquickjs",
  "rumqttc",

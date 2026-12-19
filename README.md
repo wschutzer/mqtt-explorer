@@ -58,6 +58,7 @@ It is a single binary with no Python, no GTK, and no web runtime.
 | Timeline | events, JSON (`event`/`title`, `time`/`ts`, `detail`, `level`/`color`) or plain text | – |
 | Markdown text | optional; `{value}` in the text is the latest message | – |
 | Code editor | text or JSON (shown indented) | the edited text, with line numbers, JSON coloring and Format/Compact buttons |
+| Video stream | – (a camera URL) | – (see [Video](#video-rtsp-cameras)) |
 | Panel / heading | optional | – (a heading card with an icon and Markdown text) |
 | Divider | – | – (a line with a section title, drawn without a card) |
 
@@ -134,6 +135,21 @@ Its digit count, red decimal drums and unit are configurable.
   * Without one, it counts from the total at the start of the month, which is saved in the settings.
   * In the first month the program watches a meter, it counts from the first reading it saw; the label says "since …". From the next month on the figure is complete, including after restarts.
 
+## Video (RTSP cameras)
+
+The **Video stream** widget shows an IP camera, or anything else [ffmpeg](https://ffmpeg.org) can open: `rtsp://`, HTTP (MJPEG, HLS, MPEG-TS) or a video file (played in a loop).
+It needs `ffmpeg` installed (`sudo apt install ffmpeg`); the rest of the program works without it.
+
+* The URL usually looks like `rtsp://user:password@192.168.1.20:554/stream2`. Cameras often offer a smaller second stream (`stream2`, `subtype=1`, …): use it on dashboards, it costs much less to decode.
+* ffmpeg scales the picture to the card, at up to the chosen **frame rate** (10 fps by default). **Fit** shows the whole picture, **Fill** crops it to fill the card.
+* Click the picture to watch it large in a window (the stream is then decoded at the window's size).
+* A stream runs only while its card is shown: switching dashboards or tabs, hiding the card or the window stops ffmpeg. If the camera stops answering, the card says why and retries, waiting longer each time (up to 30 s).
+* Starting takes a few seconds: ffmpeg itself needs about 4 s to start on a Raspberry Pi 3, and the picture appears with the camera's next key frame.
+* **Hardware H.264 decoder** (off by default) uses the Raspberry Pi's decoder. On a Pi 3, copying frames out of it can cost more CPU than decoding a small stream in software; try it with big streams and compare in `top`. If the stream can't use it, the widget switches to software decoding by itself.
+* The camera password is kept in the settings file (readable only by you), but left out when the dashboard is exported, copied to the clipboard or shared over MQTT. It is visible to other users of the same computer in the ffmpeg command line (`ps`).
+* Scripts can switch cameras: `widgets.cam.url = 'rtsp://…'`.
+* No sound.
+
 ## Scripts (JavaScript)
 
 Like MQTT Dash, every widget can have small JavaScript programs.
@@ -156,7 +172,7 @@ These work in all four events:
 * `app.lastPayload(topic)` returns the latest payload received on any topic, or `null`.
 * `app.vars` is shared by every script and binding, e.g. `app.vars.mode = 'away'`. It is not saved.
 * `widgets.<name>` reaches another widget by its **Script name** (or by its title, e.g. `widgets['Living room']`).
-  Read `.value`, or set `.visible`, `.disabled`, `.title`, `.text`, `.color` or `.value` (as if that value had arrived).
+  Read `.value`, or set `.visible`, `.disabled`, `.title`, `.text`, `.color`, `.value` (as if that value had arrived) or, for a video widget, `.url`.
   The changes last until the program is restarted.
 
 Examples:
