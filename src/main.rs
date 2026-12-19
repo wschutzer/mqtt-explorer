@@ -7,6 +7,7 @@
 //!                 gauges, charts, ...) bound to MQTT topics.
 
 mod app;
+mod camera;
 mod config;
 mod dashboard;
 mod mqtt;
@@ -25,6 +26,37 @@ fn main() -> eframe::Result<()> {
             env!("CARGO_PKG_VERSION"),
             config::config_path().display()
         );
+        return Ok(());
+    }
+    // Camera checks without the window (same code as "Find streams").
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--scan-cameras") {
+        let base = camera::local_ipv4();
+        let onvif = camera::onvif_discover(std::time::Duration::from_secs(3));
+        for c in &onvif {
+            println!("ONVIF  {}  {} {}  {}", c.ip, c.name, c.model, c.xaddr.as_deref().unwrap_or(""));
+        }
+        for (ip, port) in base.map(|ip| camera::sweep_ports(ip, &[554, 8554])).unwrap_or_default() {
+            println!("RTSP   {ip}:{port}");
+        }
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--find-streams") {
+        // --find-streams HOST[:PORT] [USER]; the password comes from $CAMERA_PASSWORD.
+        let target = args.get(2).cloned().unwrap_or_default();
+        let (host, port) = match target.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse().unwrap_or(554)),
+            None => (target, 554),
+        };
+        let user = args.get(3).cloned().unwrap_or_default();
+        let pass = std::env::var("CAMERA_PASSWORD").unwrap_or_default();
+        let r = camera::find_streams(&host, port, &user, &pass, std::env::var("ONVIF_XADDR").ok(), &|p| eprintln!("  {p}"), &|s| {
+            println!("{:<28} {:<6} {:>4}x{:<4} {:>5} fps {:>6} kbit/s  {}  {}", s.label, s.codec, s.width, s.height, s.fps, s.kbps, s.status, s.url)
+        });
+        match r {
+            Ok(d) => println!("{d}"),
+            Err(e) => println!("error: {e}"),
+        }
         return Ok(());
     }
     let options = eframe::NativeOptions {

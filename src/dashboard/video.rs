@@ -352,12 +352,17 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
 
 pub fn editor_rows(ui: &mut egui::Ui, c: &mut WidgetCfg) {
     ui.label("Stream URL");
-    ui.add(
-        TextEdit::singleline(&mut c.video_url)
-            .hint_text("rtsp://user:password@camera:554/stream2")
-            .desired_width(f32::INFINITY),
-    )
-    .on_hover_text("RTSP, HTTP (MJPEG, HLS) or a video file: anything ffmpeg can open.\nThe password is left out when the dashboard is exported or shared.");
+    ui.vertical(|ui| {
+        ui.add(
+            TextEdit::singleline(&mut c.video_url)
+                .hint_text("rtsp://user:password@camera:554/stream2")
+                .desired_width(f32::INFINITY),
+        )
+        .on_hover_text("RTSP, HTTP (MJPEG, HLS) or a video file: anything ffmpeg can open.\nThe password is left out when the dashboard is exported or shared.");
+        if ui.button("Find streams\u{2026}").on_hover_text("Look for cameras on the network and list their streams").clicked() {
+            super::browse::open(&c.video_url);
+        }
+    });
     ui.end_row();
     ui.label("RTSP transport");
     ui.horizontal(|ui| {

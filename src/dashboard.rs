@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 mod chart;
 mod display;
+mod browse;
 mod manage;
 mod video;
 pub use video::{sweep as video_sweep, without_secrets};
@@ -4157,6 +4158,10 @@ pub fn editor_window(ctx: &egui::Context, dui: &mut DashUi, dashboards: &mut [Da
                 }
             });
         });
+    // The video widget's stream finder: a window of its own, not inside the editor.
+    if ed.cfg.kind == Kind::Video {
+        browse::window(ctx, &mut ed.cfg.video_url);
+    }
 
     if save {
         let Some(ed) = dui.editor.take() else { return };
