@@ -1,5 +1,6 @@
-//! Video widget: an RTSP camera (or anything ffmpeg can open) decoded by an
-//! `ffmpeg` child process, scaled by ffmpeg to the card's size and read as
+//! Video widget: an RTSP camera, an MJPEG stream, or anything ffmpeg can open.
+//! H.264 and MJPEG cameras are decoded built in (see native.rs); the rest by
+//! an `ffmpeg` child process, scaled by ffmpeg to the card's size and read as
 //! raw RGBA frames. The stream runs only while its card is drawn.
 
 use super::*;
@@ -12,24 +13,32 @@ use std::sync::{Arc, Mutex};
 const MAX_W: f32 = 1920.0;
 const MAX_H: f32 = 1080.0;
 /// The reader stops a stream nobody has drawn for this long (window hidden).
-const UNSEEN_S: f64 = 3.0;
+pub const UNSEEN_S: f64 = 3.0;
 
+/// What a decoder thread and the card share.
 #[derive(Default)]
-struct Shared {
+pub struct Shared {
     /// Newest frame not shown yet.
-    frame: Mutex<Option<Vec<u8>>>,
-    frames: AtomicU64,
+    pub frame: Mutex<Option<Vec<u8>>>,
+    pub frames: AtomicU64,
     /// When the card last drew it (f64 bits).
-    seen: AtomicU64,
-    /// Last message ffmpeg printed.
-    error: Mutex<String>,
-    done: AtomicBool,
+    pub seen: AtomicU64,
+    /// Last error message.
+    pub error: Mutex<String>,
+    pub done: AtomicBool,
     /// Stopped because nobody was looking, not because of an error.
-    idle: AtomicBool,
+    pub idle: AtomicBool,
+    /// The card is done with the stream: the built-in decoder stops.
+    pub stop: AtomicBool,
+    /// The built-in decoder can't play this stream (why): ffmpeg should.
+    pub fallback: Mutex<Option<String>>,
+    /// What the built-in decoder is decoding, for the hover text.
+    pub decoder: Mutex<String>,
 }
 
 struct Stream {
-    child: Child,
+    /// None: the built-in decoder.
+    child: Option<Child>,
     shared: Arc<Shared>,
     size: [usize; 2],
     /// URL and settings it was started with.
@@ -38,8 +47,11 @@ struct Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(c) = self.child.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }
 
@@ -53,7 +65,11 @@ pub struct VideoState {
     /// The hardware decoder did not work for this widget: use software.
     hw_failed: bool,
     /// Which decoder the running stream uses, for the hover text.
-    decoder: &'static str,
+    decoder: String,
+    /// The built-in decoder can't play this stream (why): ffmpeg plays it.
+    native_failed: Option<String>,
+    /// Built-in starts in a row that showed nothing.
+    native_misses: u32,
     status: String,
     /// Shown large in a window.
     big: bool,
@@ -101,6 +117,22 @@ fn password_span(url: &str) -> Option<(usize, usize)> {
     let at = rest[..auth_end].rfind('@')?;
     let colon = rest[..at].find(':')?;
     Some((start + colon + 1, start + at))
+}
+
+/// `text` with the password of `url` hidden, wherever the URL appears.
+pub fn redact_in(text: &str, url: &str) -> String {
+    match password_span(url) {
+        Some((a, b)) if b > a => text.replace(url, &redact(url)).replace(&url[a..b], "***"),
+        _ => text.to_string(),
+    }
+}
+
+/// Is there an ffmpeg to fall back on?
+fn have_ffmpeg() -> bool {
+    static HAVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAVE.get_or_init(|| {
+        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("ffmpeg").is_file()))
+    })
 }
 
 /// Copies of widgets for sharing: camera passwords left out.
@@ -198,12 +230,26 @@ fn spawn(ctx: &egui::Context, cfg: &WidgetCfg, url: &str, key: String, size: [us
             let line = line.trim();
             if !line.is_empty() {
                 // ffmpeg may print the URL: never show its password.
-                let clean = line.replace(&secret, &redact(&secret));
+                let clean = redact_in(line, &secret);
                 *sh.error.lock().unwrap() = clean;
             }
         }
     });
-    Ok(Stream { child, shared, size, key })
+    Ok(Stream { child: Some(child), shared, size, key })
+}
+
+fn spawn_native(ctx: &egui::Context, cfg: &WidgetCfg, url: &str, key: String, size: [usize; 2], now: f64) -> Result<Stream, String> {
+    let shared = Arc::new(Shared::default());
+    shared.seen.store(now.to_bits(), Ordering::Relaxed);
+    let job = super::native::Job {
+        url: url.to_string(),
+        udp: cfg.video_udp,
+        fps: cfg.video_fps,
+        fit: super::native::Fit { crop: crop_of(cfg), stretch: cfg.video_stretch },
+        size,
+    };
+    super::native::spawn(ctx, job, shared.clone())?;
+    Ok(Stream { child: None, shared, size, key })
 }
 
 /// How much to crop: 0 = whole picture, 1 = fill.
@@ -231,7 +277,10 @@ fn near(a: [usize; 2], b: [usize; 2]) -> bool {
 pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
     let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
     let url = st.url_override.clone().unwrap_or_else(|| cfg.video_url.trim().to_string());
-    let key = format!("{url}|{}|{}|{:.2}|{}|{}", cfg.video_udp, cfg.video_fps, crop_of(cfg), cfg.video_stretch, cfg.video_hw);
+    let key = format!(
+        "{url}|{}|{}|{:.2}|{}|{}|{}",
+        cfg.video_udp, cfg.video_fps, crop_of(cfg), cfg.video_stretch, cfg.video_hw, cfg.video_ffmpeg
+    );
     let vs = st.video.get_or_insert_with(VideoState::default);
     vs.drawn = now;
     let p = ui.painter_at(rect);
@@ -254,8 +303,21 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
         let frames = s.shared.frames.load(Ordering::Relaxed);
         let err = s.shared.error.lock().unwrap().clone();
         let idle = s.shared.idle.load(Ordering::Relaxed);
+        let fallback = s.shared.fallback.lock().unwrap().take();
+        let native = s.child.is_none();
         drop(s);
+        if native && frames == 0 && !idle {
+            vs.native_misses += 1;
+        }
         if idle {
+            vs.retry_at = now;
+        } else if let Some(why) = fallback {
+            // Not for the built-in decoder: ffmpeg, at once.
+            vs.native_failed = Some(why);
+            vs.retry_at = now;
+        } else if native && vs.native_misses >= 3 && have_ffmpeg() && !super::native::final_error(&err) {
+            // Three tries and nothing: perhaps ffmpeg gets along with this camera.
+            vs.native_failed = Some(if err.is_empty() { "the built-in decoder showed nothing".into() } else { err });
             vs.retry_at = now;
         } else if frames == 0 && !vs.hw_failed && cfg.video_hw {
             // Perhaps not H.264, or no hardware decoder here: software from now on.
@@ -273,6 +335,8 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
         if s.key != key {
             vs.stream = None;
             vs.retry_at = now;
+            vs.native_failed = None;
+            vs.native_misses = 0;
         } else if !near(s.size, want) {
             let since = *vs.resize_since.get_or_insert(now);
             if now - since > 0.6 {
@@ -288,11 +352,27 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
     }
     if vs.stream.is_none() {
         if now >= vs.retry_at {
+            let native = !cfg.video_ffmpeg && !cfg.video_hw && vs.native_failed.is_none() && super::native::can_try(&url);
             let hw = cfg.video_hw && !vs.hw_failed;
-            match spawn(ui.ctx(), cfg, &url, key, want, hw, now) {
+            let started = if native { spawn_native(ui.ctx(), cfg, &url, key, want, now) } else { spawn(ui.ctx(), cfg, &url, key, want, hw, now) };
+            match started {
                 Ok(s) => {
                     vs.stream = Some(s);
-                    vs.decoder = if hw { "hardware" } else if cfg.video_hw { "software (the hardware decoder did not work for this stream)" } else { "software" };
+                    vs.decoder = if native {
+                        String::new()
+                    } else {
+                        let how = if hw {
+                            "hardware"
+                        } else if cfg.video_hw {
+                            "software (the hardware decoder did not work for this stream)"
+                        } else {
+                            "software"
+                        };
+                        match &vs.native_failed {
+                            Some(why) => format!("ffmpeg, {how} \u{2013} {why}"),
+                            None => format!("ffmpeg, {how}"),
+                        }
+                    };
                     if vs.tex.is_none() {
                         vs.status = "Connecting\u{2026}".into();
                     }
@@ -300,7 +380,11 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
                 Err(e) => {
                     vs.fails += 1;
                     vs.retry_at = now + retry_delay(vs.fails).max(10.0);
-                    vs.status = e;
+                    vs.status = match (&vs.native_failed, have_ffmpeg()) {
+                        // Can't play it built in, and there is no ffmpeg.
+                        (Some(why), false) => format!("Can't show this stream: {why}. Installing ffmpeg would help (sudo apt install ffmpeg)."),
+                        _ => e,
+                    };
                 }
             }
         } else {
@@ -318,6 +402,7 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
                 None => vs.tex = Some(ui.ctx().load_texture(format!("video-{}", cfg.id), img, egui::TextureOptions::LINEAR)),
             }
             vs.fails = 0;
+            vs.native_misses = 0;
             vs.status.clear();
         }
     }
@@ -340,7 +425,11 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
     }
     if resp.hovered() {
         let click = if vs.big { "Click to close the large view" } else { "Click to view large" };
-        resp.on_hover_text(if vs.decoder.is_empty() { click.to_string() } else { format!("{click}\nDecoding: {}", vs.decoder) });
+        let decoder = match &vs.stream {
+            Some(s) if s.child.is_none() => s.shared.decoder.lock().unwrap().clone(),
+            _ => vs.decoder.clone(),
+        };
+        resp.on_hover_text(if decoder.is_empty() { click.to_string() } else { format!("{click}\nDecoding: {decoder}") });
     }
 
     if vs.big {
@@ -377,7 +466,11 @@ pub fn editor_rows(ui: &mut egui::Ui, c: &mut WidgetCfg) {
                 .hint_text("rtsp://user:password@camera:554/stream2")
                 .desired_width(f32::INFINITY),
         )
-        .on_hover_text("RTSP, HTTP (MJPEG, HLS) or a video file: anything ffmpeg can open.\nThe password is left out when the dashboard is exported or shared.");
+        .on_hover_text(
+            "RTSP (H.264 or MJPEG) and HTTP MJPEG streams or JPEG snapshots play built in.\n\
+             H.265, HLS, HTTPS and video files need ffmpeg (sudo apt install ffmpeg).\n\
+             The password is left out when the dashboard is exported or shared.",
+        );
         if ui.button("Find streams\u{2026}").on_hover_text("Look for cameras on the network and list their streams").clicked() {
             super::browse::open(&c.video_url);
         }
@@ -426,12 +519,28 @@ pub fn editor_rows(ui: &mut egui::Ui, c: &mut WidgetCfg) {
         }
     });
     ui.end_row();
-    ui.label("Decoding");
-    ui.checkbox(&mut c.video_hw, "Hardware H.264 decoder (Raspberry Pi)").on_hover_text(
-        "Worth trying for big streams (1080p, High profile). On a Pi 3, copying the frames out of\n\
-         the decoder can cost more CPU than decoding small streams in software, so compare in top.\n\
-         Falls back to software decoding by itself if the stream or the machine can't use it.",
-    );
+    if c.video_hw {
+        c.video_ffmpeg = true;
+    }
+    ui.label("Decoder");
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut c.video_ffmpeg, false, "Built-in").on_hover_text(
+                "H.264 and MJPEG, without ffmpeg. Other streams (H.265, HLS, files)\n\
+                 go to ffmpeg by themselves, if it is installed.",
+            );
+            ui.radio_value(&mut c.video_ffmpeg, true, "ffmpeg").on_hover_text("Always use ffmpeg (it must be installed)");
+        });
+        if c.video_ffmpeg {
+            ui.checkbox(&mut c.video_hw, "Hardware H.264 decoder (Raspberry Pi)").on_hover_text(
+                "Worth trying for big streams (1080p, High profile). On a Pi 3, copying the frames out of\n\
+                 the decoder can cost more CPU than decoding small streams in software, so compare in top.\n\
+                 Falls back to software decoding by itself if the stream or the machine can't use it.",
+            );
+        } else {
+            c.video_hw = false;
+        }
+    });
     ui.end_row();
 }
 

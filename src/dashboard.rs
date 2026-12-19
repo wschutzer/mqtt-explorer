@@ -15,6 +15,7 @@ mod chart;
 mod display;
 mod browse;
 mod manage;
+mod native;
 mod video;
 pub use video::{sweep as video_sweep, without_secrets};
 pub use manage::save_snapshot;
@@ -368,6 +369,8 @@ pub struct WidgetCfg {
     /// Fill the card by distorting the picture.
     pub video_stretch: bool,
     pub video_hw: bool,
+    /// Always decode with ffmpeg, not the built-in decoder.
+    pub video_ffmpeg: bool,
     /// Color the value from blue (low) to red (high) instead of one color.
     pub gradient: bool,
     /// Measuring widgets: unit shown after the value (V, A, W ...).
@@ -550,6 +553,7 @@ impl Default for WidgetCfg {
             video_crop: 0.0,
             video_stretch: false,
             video_hw: false,
+            video_ffmpeg: false,
             minor_ticks: 4,
             gradient: false,
             unit: String::new(),
@@ -1071,6 +1075,11 @@ pub struct WState {
 }
 
 impl WState {
+    #[cfg(test)]
+    pub fn on_message(&mut self, cfg: &WidgetCfg, topic: &str, payload: &[u8], ts: f64) {
+        self.on_message_path(cfg, &cfg.json_path, topic, payload, ts);
+    }
+
     /// Take in a message, with the JSON path to use (empty when a script already picked the value).
     pub fn on_message_path(&mut self, cfg: &WidgetCfg, path: &str, topic: &str, payload: &[u8], ts: f64) {
         if cfg.kind == Kind::Image {
