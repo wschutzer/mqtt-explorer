@@ -52,6 +52,8 @@ pub struct VideoState {
     retry_at: f64,
     /// The hardware decoder did not work for this widget: use software.
     hw_failed: bool,
+    /// Which decoder the running stream uses, for the hover text.
+    decoder: &'static str,
     status: String,
     /// Shown large in a window.
     big: bool,
@@ -119,15 +121,26 @@ fn spawn(ctx: &egui::Context, cfg: &WidgetCfg, url: &str, key: String, size: [us
         // A file: play it at its own pace, looping.
         cmd.args(["-re", "-stream_loop", "-1"]);
     }
+    if lower.contains("://") {
+        // Live: time frames by arrival. Cameras' own timestamps jump around,
+        // and the frame rate filter then holds, repeats or skips frames.
+        cmd.args(["-use_wallclock_as_timestamps", "1"]);
+    }
     cmd.args(["-fflags", "nobuffer", "-flags", "low_delay"]);
     if hw {
         cmd.args(["-c:v", "h264_v4l2m2m"]);
     }
     cmd.arg("-i").arg(url);
-    let fit = if cfg.video_fill {
-        format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
+    let fit = if cfg.video_stretch {
+        format!("scale={w}:{h}")
     } else {
-        format!("scale={w}:{h}:force_original_aspect_ratio=decrease,format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0")
+        // Scale between "fits inside" (t = 0) and "covers" (t = 1), crop
+        // what sticks out, pad what is missing.
+        let t = crop_of(cfg);
+        let k = format!("min({w}/iw\\,{h}/ih)*pow(max({w}/iw\\,{h}/ih)/min({w}/iw\\,{h}/ih)\\,{t:.3})");
+        format!(
+            "scale=w='2*trunc(iw*{k}/2)':h='2*trunc(ih*{k}/2)',crop='min(iw,{w})':'min(ih,{h})',format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0"
+        )
     };
     let vf = format!("fps={},{fit},format=rgba", cfg.video_fps.clamp(1, 30));
     cmd.args(["-an", "-sn", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
@@ -193,6 +206,11 @@ fn spawn(ctx: &egui::Context, cfg: &WidgetCfg, url: &str, key: String, size: [us
     Ok(Stream { child, shared, size, key })
 }
 
+/// How much to crop: 0 = whole picture, 1 = fill.
+fn crop_of(cfg: &WidgetCfg) -> f32 {
+    if cfg.video_fill { 1.0 } else { cfg.video_crop.clamp(0.0, 1.0) }
+}
+
 fn retry_delay(fails: u32) -> f64 {
     (2f64.powi(fails.min(5) as i32)).min(30.0)
 }
@@ -213,7 +231,7 @@ fn near(a: [usize; 2], b: [usize; 2]) -> bool {
 pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
     let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
     let url = st.url_override.clone().unwrap_or_else(|| cfg.video_url.trim().to_string());
-    let key = format!("{url}|{}|{}|{}|{}", cfg.video_udp, cfg.video_fps, cfg.video_fill, cfg.video_hw);
+    let key = format!("{url}|{}|{}|{:.2}|{}|{}", cfg.video_udp, cfg.video_fps, crop_of(cfg), cfg.video_stretch, cfg.video_hw);
     let vs = st.video.get_or_insert_with(VideoState::default);
     vs.drawn = now;
     let p = ui.painter_at(rect);
@@ -274,6 +292,7 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
             match spawn(ui.ctx(), cfg, &url, key, want, hw, now) {
                 Ok(s) => {
                     vs.stream = Some(s);
+                    vs.decoder = if hw { "hardware" } else if cfg.video_hw { "software (the hardware decoder did not work for this stream)" } else { "software" };
                     if vs.tex.is_none() {
                         vs.status = "Connecting\u{2026}".into();
                     }
@@ -320,7 +339,8 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
         p.galley(box_.min + vec2(6.0, 4.0), g, Color32::from_gray(220));
     }
     if resp.hovered() {
-        resp.on_hover_text(if vs.big { "Click to close the large view" } else { "Click to view large" });
+        let click = if vs.big { "Click to close the large view" } else { "Click to view large" };
+        resp.on_hover_text(if vs.decoder.is_empty() { click.to_string() } else { format!("{click}\nDecoding: {}", vs.decoder) });
     }
 
     if vs.big {
@@ -375,10 +395,36 @@ pub fn editor_rows(ui: &mut egui::Ui, c: &mut WidgetCfg) {
     ui.add(egui::DragValue::new(&mut c.video_fps).range(1..=30).suffix(" fps"))
         .on_hover_text("Fewer frames use less CPU");
     ui.end_row();
+    if c.video_fill {
+        c.video_fill = false;
+        c.video_crop = 1.0;
+    }
     ui.label("Picture");
-    ui.horizontal(|ui| {
-        ui.radio_value(&mut c.video_fill, false, "Fit (whole picture)");
-        ui.radio_value(&mut c.video_fill, true, "Fill (crop the edges)");
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            let whole = !c.video_stretch && c.video_crop <= 0.0;
+            let fill = !c.video_stretch && c.video_crop >= 1.0;
+            if ui.radio(whole, "Whole picture").on_hover_text("Black bars where the shapes differ").clicked() {
+                c.video_stretch = false;
+                c.video_crop = 0.0;
+            }
+            if ui.radio(fill, "Fill (crop the edges)").clicked() {
+                c.video_stretch = false;
+                c.video_crop = 1.0;
+            }
+            if ui.radio(c.video_stretch, "Stretch").on_hover_text("Fill the card with the whole picture, distorted").clicked() {
+                c.video_stretch = true;
+            }
+        });
+        if !c.video_stretch {
+            ui.horizontal(|ui| {
+                let mut pct = (c.video_crop * 100.0).round();
+                if ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).step_by(5.0).suffix(" %")).changed() {
+                    c.video_crop = pct / 100.0;
+                }
+                ui.label(RichText::new("crop: 0 % shows it all, 100 % fills the card").weak());
+            });
+        }
     });
     ui.end_row();
     ui.label("Decoding");

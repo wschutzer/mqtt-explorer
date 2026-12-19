@@ -361,7 +361,12 @@ pub struct WidgetCfg {
     pub video_url: String,
     pub video_udp: bool,
     pub video_fps: u32,
+    /// Old "Fill" switch: same as video_crop = 1.
     pub video_fill: bool,
+    /// 0 = whole picture with bars, 1 = fill the card, cropping the edges.
+    pub video_crop: f32,
+    /// Fill the card by distorting the picture.
+    pub video_stretch: bool,
     pub video_hw: bool,
     /// Color the value from blue (low) to red (high) instead of one color.
     pub gradient: bool,
@@ -542,6 +547,8 @@ impl Default for WidgetCfg {
             video_udp: false,
             video_fps: 10,
             video_fill: false,
+            video_crop: 0.0,
+            video_stretch: false,
             video_hw: false,
             minor_ticks: 4,
             gradient: false,
