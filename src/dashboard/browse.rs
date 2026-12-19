@@ -32,7 +32,10 @@ struct Preview {
 #[derive(Default)]
 struct Browser {
     open: bool,
-    last_shown: f64,
+    /// The pass this window was last drawn in: when the editor closes, the
+    /// window stops being drawn, and closes too.
+    last_pass: u64,
+    focus_login: bool,
     host: String,
     port: u16,
     user: String,
@@ -82,16 +85,17 @@ pub fn window(ctx: &egui::Context, url: &mut String) {
 fn window_inner(ctx: &egui::Context, url: &mut String, b: &mut Browser) {
     {
         let now = now();
+        let pass = ctx.cumulative_pass_nr();
         // The editor was closed in between: so is this window.
-        if b.open && now - b.last_shown > 1.0 && b.last_shown > 0.0 {
+        if b.open && b.last_pass > 0 && pass > b.last_pass + 1 {
             b.open = false;
         }
         if !b.open {
             b.preview = None;
-            b.last_shown = 0.0;
+            b.last_pass = 0;
             return;
         }
-        b.last_shown = now;
+        b.last_pass = pass;
         poll(b);
         let mut open = true;
         egui::Window::new("Find camera streams")
@@ -233,35 +237,49 @@ fn body(ui: &mut egui::Ui, b: &mut Browser, url: &mut String, now: f64) {
         }
         ui.label(RichText::new(&b.scan_note).color(weak));
     });
+    let mut pick = None;
     if !b.cameras.is_empty() {
-        egui::ScrollArea::vertical().id_salt("cams").max_height(130.0).show(ui, |ui| {
-            for c in b.cameras.clone() {
-                let mut text = c.ip.to_string();
-                let desc = [c.name.as_str(), c.model.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" \u{b7} ");
-                if !desc.is_empty() {
-                    text.push_str(&format!("   {desc}"));
+        ui.label(RichText::new("Click a camera to list its streams (it may ask for its user and password first).").size(11.0).color(weak));
+        egui::ScrollArea::vertical().id_salt("cams").max_height(150.0).show(ui, |ui| {
+            egui::Grid::new("cam-list").num_columns(3).striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
+                for (i, c) in b.cameras.iter().enumerate() {
+                    let desc = [c.name.as_str(), c.model.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" \u{b7} ");
+                    let selected = b.host == c.ip.to_string();
+                    let mut text = RichText::new(c.ip.to_string());
+                    if selected {
+                        text = text.strong();
+                    }
+                    if ui.selectable_label(selected, text).on_hover_text("List this camera's streams").clicked() {
+                        pick = Some(i);
+                    }
+                    let mut tags = Vec::new();
+                    if c.xaddr.is_some() {
+                        tags.push("ONVIF".to_string());
+                    }
+                    if let Some(p) = c.rtsp_port {
+                        tags.push(format!("RTSP :{p}"));
+                    }
+                    ui.label(RichText::new(format!("{desc}   {}", tags.join(", "))).color(weak));
+                    if ui.add_enabled(b.find.is_none(), egui::Button::new("Streams\u{2026}")).clicked() {
+                        pick = Some(i);
+                    }
+                    ui.end_row();
                 }
-                let mut tags = Vec::new();
-                if c.xaddr.is_some() {
-                    tags.push("ONVIF".to_string());
-                }
-                if let Some(p) = c.rtsp_port {
-                    tags.push(format!("RTSP :{p}"));
-                }
-                if !tags.is_empty() {
-                    text.push_str(&format!("   [{}]", tags.join(", ")));
-                }
-                let selected = b.host == c.ip.to_string();
-                if ui.selectable_label(selected, text).clicked() {
-                    b.host = c.ip.to_string();
-                    b.port = c.rtsp_port.unwrap_or(554);
-                    b.xaddr = c.xaddr.clone();
-                    b.streams.clear();
-                    b.find_error.clear();
-                    b.find_note.clear();
-                }
-            }
+            });
         });
+    }
+    if let Some(i) = pick {
+        let c = b.cameras[i].clone();
+        b.host = c.ip.to_string();
+        b.port = c.rtsp_port.unwrap_or(554);
+        b.xaddr = c.xaddr.clone();
+        b.find_note.clear();
+        if b.find.is_none() {
+            start_find(b, ui.ctx());
+        }
+        if b.user.is_empty() || b.pass.is_empty() {
+            b.focus_login = true;
+        }
     }
     ui.separator();
     egui::Grid::new("cam-login").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
@@ -276,14 +294,22 @@ fn body(ui: &mut egui::Ui, b: &mut Browser, url: &mut String, now: f64) {
         ui.end_row();
         ui.label("User");
         ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(&mut b.user).hint_text("admin").desired_width(120.0));
+            let u = ui.add(TextEdit::singleline(&mut b.user).hint_text("admin").desired_width(120.0));
             ui.label("Password");
-            ui.add(TextEdit::singleline(&mut b.pass).password(true).desired_width(140.0));
+            let p = ui.add(TextEdit::singleline(&mut b.pass).password(true).desired_width(140.0));
+            if std::mem::take(&mut b.focus_login) {
+                if b.user.is_empty() { u.request_focus() } else { p.request_focus() }
+            }
+            // Enter in the password field lists the streams.
+            if p.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && b.find.is_none() {
+                b.focus_login = false;
+                start_find(b, ui.ctx());
+            }
         });
         ui.end_row();
     });
     ui.horizontal(|ui| {
-        if ui.add_enabled(b.find.is_none(), egui::Button::new("Find streams")).clicked() {
+        if ui.add_enabled(b.find.is_none() && !b.host.trim().is_empty(), egui::Button::new("Find streams")).clicked() {
             start_find(b, ui.ctx());
         }
         if b.find.is_some() {
@@ -324,7 +350,7 @@ fn body(ui: &mut egui::Ui, b: &mut Browser, url: &mut String, now: f64) {
                         if ui.button("Preview").clicked() {
                             preview_req = Some(i);
                         }
-                        if ui.button("Use").on_hover_text("Put this stream, with the user and password, in the widget").clicked() {
+                        if ui.button("Use this stream").on_hover_text("Put this stream's URL, with the user and password, in the widget's Stream URL").clicked() {
                             use_req = Some(i);
                         }
                     } else {

@@ -143,8 +143,8 @@ It needs `ffmpeg` installed (`sudo apt install ffmpeg`); the rest of the program
 * The URL usually looks like `rtsp://user:password@192.168.1.20:554/stream2`. Cameras often offer a smaller second stream (`stream2`, `subtype=1`, …): use it on dashboards, it costs much less to decode.
 * **Find streams…** (in the widget's settings) helps find that URL:
   * **Scan the network** lists the cameras that answer ONVIF discovery and the hosts of your local network (`x.y.z.1–254`) with an open RTSP port (554 or 8554).
-  * Pick one (or type its address), give its user and password, and **Find streams** lists its streams with codec, size, frame rate and bitrate. ONVIF cameras say which streams they have; for others, the usual addresses of common brands are tried (Hikvision, Dahua/Amcrest, Reolink, Tapo, Axis, Foscam, …). If the camera rejects the password, it stops at once, so the camera doesn't lock the account.
-  * ★ marks the stream suggested for a card (the smallest H.264 one). **Preview** shows it live, **Use** puts it in the widget, with the user and password.
+  * Click a camera (or type its address and press **Find streams**) to list its streams with codec, size, frame rate and bitrate. ONVIF cameras say which streams they have; for others, the usual addresses of common brands are tried (Hikvision, Dahua/Amcrest, Reolink, Tapo, Axis, Foscam, …). If the camera rejects the password, it stops at once, so the camera doesn't lock the account.
+  * ★ marks the stream suggested for a card (the smallest H.264 one). **Preview** shows it live, **Use this stream** puts it in the widget, with the user and password.
   * The same checks work from a terminal: `mqtt-explorer --scan-cameras`, and `CAMERA_PASSWORD=… mqtt-explorer --find-streams 192.168.1.20[:554] admin`.
 * ffmpeg scales the picture to the card, at up to the chosen **frame rate** (10 fps by default). **Fit** shows the whole picture, **Fill** crops it to fill the card.
 * Click the picture to watch it large in a window (the stream is then decoded at the window's size).
