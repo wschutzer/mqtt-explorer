@@ -1123,32 +1123,38 @@ impl App {
         ui.add_space(4.0);
         ui.strong("Subscriptions");
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 170.0).max(60.0);
-            let r = ui.add(TextEdit::singleline(&mut self.sub_input).desired_width(w).hint_text("# or sensors/+/temp"));
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            egui::ComboBox::from_id_salt("sub-qos")
-                .width(56.0)
-                .selected_text(format!("QoS {}", self.sub_qos))
-                .show_ui(ui, |ui| {
-                    for q in 0..=2u8 {
-                        ui.selectable_value(&mut self.sub_qos, q, format!("QoS {q}"));
-                    }
-                });
-            if ui.button("Subscribe").clicked() || enter {
-                let f = self.sub_input.trim().to_string();
-                if valid_filter(&f) {
-                    self.cfg.subscriptions.insert(f.clone(), self.sub_qos);
-                    self.sync_subscriptions();
-                    self.dirty = true;
-                    self.info = if self.link.connected {
-                        format!("Subscribed to {f}")
+            // Right to left: the button and QoS first, the text field takes the
+            // rest. (A fixed allowance for them made the row a little wider than
+            // the panel, and the panel then grew on every repaint.)
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let clicked = ui.button("Subscribe").clicked();
+                egui::ComboBox::from_id_salt("sub-qos")
+                    .width(56.0)
+                    .selected_text(format!("QoS {}", self.sub_qos))
+                    .show_ui(ui, |ui| {
+                        for q in 0..=2u8 {
+                            ui.selectable_value(&mut self.sub_qos, q, format!("QoS {q}"));
+                        }
+                    });
+                let w = ui.available_width().max(40.0);
+                let r = ui.add(TextEdit::singleline(&mut self.sub_input).desired_width(w).hint_text("# or sensors/+/temp"));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if clicked || enter {
+                    let f = self.sub_input.trim().to_string();
+                    if valid_filter(&f) {
+                        self.cfg.subscriptions.insert(f.clone(), self.sub_qos);
+                        self.sync_subscriptions();
+                        self.dirty = true;
+                        self.info = if self.link.connected {
+                            format!("Subscribed to {f}")
+                        } else {
+                            format!("Will subscribe to {f} once connected")
+                        };
                     } else {
-                        format!("Will subscribe to {f} once connected")
-                    };
-                } else {
-                    self.info = "Not a valid topic filter. Examples:  #    sensors/#    home/+/temperature".into();
+                        self.info = "Not a valid topic filter. Examples:  #    sensors/#    home/+/temperature".into();
+                    }
                 }
-            }
+            });
         });
         let mut remove = None;
         egui::ScrollArea::vertical().id_salt("subs").max_height(70.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -1187,7 +1193,7 @@ impl App {
                     self.detail_cache = None;
                     self.limit_warned = false;
                 }
-                let r = ui.add(TextEdit::singleline(&mut self.tree_filter).hint_text("filter").desired_width(ui.available_width().clamp(60.0, 200.0)));
+                let r = ui.add(TextEdit::singleline(&mut self.tree_filter).hint_text("filter").desired_width(ui.available_width().min(200.0).max(20.0)));
                 if r.changed() {
                     self.tree.set_filter(&self.tree_filter);
                 }
@@ -1202,7 +1208,7 @@ impl App {
         let show_time = full.width() >= 420.0;
         let show_count = full.width() >= 300.0;
         let count_w = if show_count { 56.0 } else { 0.0 };
-        let time_w = if show_time { 96.0 } else { 0.0 };
+        let time_w = if show_time { 108.0 } else { 0.0 };
         let font = FontId::proportional(14.0);
         // Topic column: as wide as the widest visible name (with its indent),
         // at least 80 px, leaving 70 px for the value.
