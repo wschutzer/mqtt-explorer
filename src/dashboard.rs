@@ -1066,15 +1066,18 @@ pub struct WState {
     pub disp_text: Option<String>,
     pub disp_color: Option<Color32>,
     pub script_error: Option<String>,
+    /// The last message had no value at the widget's JSON path.
+    pub path_miss: Option<String>,
 }
 
 impl WState {
-    pub fn on_message(&mut self, cfg: &WidgetCfg, topic: &str, payload: &[u8], ts: f64) {
+    /// Take in a message, with the JSON path to use (empty when a script already picked the value).
+    pub fn on_message_path(&mut self, cfg: &WidgetCfg, path: &str, topic: &str, payload: &[u8], ts: f64) {
         if cfg.kind == Kind::Image {
-            let bytes = if cfg.json_path.trim().is_empty() {
+            let bytes = if path.trim().is_empty() {
                 payload.to_vec()
             } else {
-                match json_extract(&String::from_utf8_lossy(payload), &cfg.json_path) {
+                match json_extract(&String::from_utf8_lossy(payload), &path) {
                     Some(v) => v.into_bytes(),
                     None => return,
                 }
@@ -1108,20 +1111,25 @@ impl WState {
                 }
             }
         }
-        let val = if cfg.json_path.trim().is_empty() {
+        let val = if path.trim().is_empty() {
             raw.trim().to_string()
         } else {
-            match json_extract(&raw, &cfg.json_path) {
+            match json_extract(&raw, &path) {
                 Some(v) => v,
                 None if cfg.kind == Kind::Log => raw.trim().to_string(),
-                None => return, // not the value we are looking for
+                None => {
+                    // Not the value we are looking for; say so while nothing has been shown yet.
+                    self.path_miss = Some(format!("JSON path \u{201c}{}\u{201d} not found in: {}", path.trim(), preview(payload, 120)));
+                    return;
+                }
             }
         };
+        self.path_miss = None;
         let keep = cfg.history.clamp(2, 10_000) as usize;
         match cfg.kind {
             Kind::Log => {
                 let wild = cfg.sub_topic.contains(['#', '+']);
-                let shown = if cfg.json_path.trim().is_empty() { preview(payload, 300) } else { val.clone() };
+                let shown = if path.trim().is_empty() { preview(payload, 300) } else { val.clone() };
                 let line = if wild {
                     format!("{}  {}  {}", fmt_hms(ts), topic, shown)
                 } else {
@@ -2311,6 +2319,11 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
     if let Some(err) = &st.script_error {
         ui.add(Label::new(RichText::new("\u{26a0} script error").size(11.0).color(ui.visuals().error_fg_color)))
             .on_hover_text(err);
+    }
+    // A fixed topic misses only by mistake; with wildcards, other messages may lack the field.
+    if let Some(miss) = st.path_miss.as_ref().filter(|_| st.value.is_none() || !cfg.sub_topic.contains(['#', '+'])) {
+        ui.add(Label::new(RichText::new("\u{26a0} JSON path not found").size(11.0).color(ui.visuals().warn_fg_color)))
+            .on_hover_text(miss);
     }
     ui.visuals_mut().selection.bg_fill = accent;
 
@@ -4234,8 +4247,9 @@ fn script_section(ui: &mut egui::Ui, c: &mut WidgetCfg, tab: &mut ScriptTab) {
         let (code, help, example) = match tab {
             ScriptTab::Receive => (
                 &mut c.on_receive,
-                "Runs for every incoming message. event.payload (text) and event.topic hold it.\n\
-                 Change event.payload to transform the value; set event.preventDefault = true to ignore the message.",
+                "Runs for every incoming message, before the JSON path. event.payload (text) and event.topic hold it.\n\
+                 Change event.payload to transform the value; set event.preventDefault = true to ignore the message.\n\
+                 If the new payload has no field at the JSON path (say, a plain number), it is used as it is.",
                 "// Celsius in a JSON payload -> Fahrenheit\nvar j = JSON.parse(event.payload);\nevent.payload = (j.temp * 9 / 5 + 32).toFixed(1);",
             ),
             ScriptTab::Display => (

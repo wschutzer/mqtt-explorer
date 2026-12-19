@@ -1724,6 +1724,7 @@ fn all_widgets<'a>(dashboards: &'a [Dashboard], popups: &'a [Popup]) -> impl Ite
 fn deliver(engine: Option<&Engine>, w: &WidgetCfg, st: &mut WState, topic: &str, payload: &[u8], ts: f64) {
     dashboard::ensure_history(w, st);
     let mut data: Cow<[u8]> = Cow::Borrowed(payload);
+    let mut path = w.json_path.as_str();
     if let Some(e) = engine.filter(|_| !w.on_receive.trim().is_empty()) {
         let mut ev = Event {
             payload: String::from_utf8_lossy(payload).into_owned(),
@@ -1737,10 +1738,15 @@ fn deliver(engine: Option<&Engine>, w: &WidgetCfg, st: &mut WState, topic: &str,
             if ev.prevent {
                 return;
             }
+            // The script may have picked the value itself (a plain number from a JSON
+            // payload): then the JSON path, which no longer matches, is skipped.
+            if !path.trim().is_empty() && ev.payload.as_bytes() != payload && crate::util::json_extract(&ev.payload, path).is_none() {
+                path = "";
+            }
             data = Cow::Owned(ev.payload.into_bytes());
         }
     }
-    st.on_message(w, topic, &data, ts);
+    st.on_message_path(w, path, topic, &data, ts);
     if let Some(e) = engine.filter(|_| !w.on_display.trim().is_empty()) {
         let mut ev = Event {
             payload: st.value.clone().unwrap_or_default(),
@@ -1862,5 +1868,32 @@ mod tests {
         assert!(parse_shared(&bytes, bytes.len() + 1).is_none());
         assert!(parse_shared(b"{\"x\":1}", 7).is_none());
         assert_eq!(slug("  My Dashboard #1 "), "my-dashboard-1");
+    }
+
+    #[test]
+    fn receive_script_with_json_path() {
+        let e = Engine::new().unwrap();
+        let mut w = WidgetCfg::new(dashboard::Kind::Thermometer, 1);
+        w.sub_topic = "t".into();
+        w.json_path = "temp".into();
+        let msg = br#"{"temp":20}"#;
+        // The script returns a plain number: the JSON path is skipped.
+        w.on_receive = "var j = JSON.parse(event.payload);\nevent.payload = (j.temp * 9 / 5 + 32).toFixed(1);".into();
+        let mut st = WState::default();
+        deliver(Some(&e), &w, &mut st, "t", msg, 1.0);
+        assert_eq!(st.value.as_deref(), Some("68.0"));
+        assert!(st.script_error.is_none() && st.path_miss.is_none());
+        // The script keeps JSON: the path still applies.
+        w.id = 2;
+        w.on_receive = "var j = JSON.parse(event.payload); j.temp += 1; event.payload = JSON.stringify(j);".into();
+        let mut st = WState::default();
+        deliver(Some(&e), &w, &mut st, "t", msg, 1.0);
+        assert_eq!(st.value.as_deref(), Some("21"));
+        // No script and no such field: a visible note instead of silence.
+        w.id = 3;
+        w.on_receive.clear();
+        let mut st = WState::default();
+        deliver(Some(&e), &w, &mut st, "t", b"23.5", 1.0);
+        assert!(st.value.is_none() && st.path_miss.is_some());
     }
 }
