@@ -321,6 +321,6 @@ The program includes the [Inter](https://github.com/rsms/inter) font by The Inte
 under the SIL Open Font License 1.1 ([assets/fonts/Inter-LICENSE.txt](assets/fonts/Inter-LICENSE.txt)).
 
 It also includes Cisco's [OpenH264](https://github.com/cisco/openh264) decoder, compiled from source
-(BSD 2-Clause license). Cisco pays the MPEG LA H.264 patent royalties only for its own prebuilt
+(BSD 2-Clause license, [assets/OpenH264-LICENSE.txt](assets/OpenH264-LICENSE.txt)). Cisco pays the MPEG LA H.264 patent royalties only for its own prebuilt
 OpenH264 binaries, not for copies compiled into other programs like this one; if that matters where
 you use it, choose the ffmpeg decoder in the widget's settings.
