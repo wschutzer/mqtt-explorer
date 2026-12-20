@@ -2376,31 +2376,58 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
 
         Kind::Switch => {
             let on = st.switch_on.unwrap_or(false);
-            let size = vec2(64.0, 32.0);
-            center_v(ui, size.y + 24.0);
-            let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-            let t = ui.ctx().animate_bool(resp.id, on);
-            let off_col = ui.visuals().widgets.inactive.bg_fill;
-            let track = if st.switch_on.is_some() { lerp_color(off_col, accent, t) } else { off_col };
-            let p = ui.painter();
-            p.rect_filled(r, CornerRadius::same(16), track);
-            if !ui.is_enabled() || st.switch_on.is_none() {
-                p.rect_stroke(r, CornerRadius::same(16), ui.visuals().widgets.inactive.fg_stroke, StrokeKind::Inside);
-            }
-            let cx = egui::lerp((r.left() + 16.0)..=(r.right() - 16.0), t);
-            p.circle_filled(pos2(cx, r.center().y), 12.0, Color32::WHITE);
-            if resp.clicked() {
-                let new = !on;
-                st.switch_on = Some(new);
-                send_raw(cfg, &cfg.switch_payload(new), out);
-            }
             let text = match st.switch_on {
                 Some(true) => cfg.present(&cfg.on_payload),
                 Some(false) => cfg.present(&cfg.off_payload),
                 None => "unknown".into(),
             };
-            ui.label(RichText::new(text).size(15.0));
+            // Track over its label when the card is tall enough; in short cards
+            // the label goes beside it, and the track shrinks if it must.
+            let area_size = ui.available_size().max(vec2(40.0, 16.0));
+            let (area, _) = ui.allocate_exact_size(area_size, Sense::hover());
+            let font = FontId::proportional(15.0);
+            let mut galley = ui.painter().layout_no_wrap(text, font.clone(), ui.visuals().text_color());
+            let gap = 6.0;
+            let stacked = area.height() >= 32.0 + gap + galley.size().y;
+            let mut th = if stacked { 32.0 } else { area.height().clamp(16.0, 32.0) };
+            if !stacked {
+                // Beside the track: make room for the label, down to a small track.
+                th = th.min(((area.width() - 8.0 - galley.size().x) / 2.0).max(18.0));
+                if 2.0 * th + 8.0 + galley.size().x > area.width() && st.switch_on.is_none() {
+                    galley = ui.painter().layout_no_wrap("?".into(), font, ui.visuals().text_color());
+                }
+            }
+            let gs = galley.size();
+            let size = vec2(th * 2.0, th);
+            let (r, label_at) = if stacked {
+                let top = area.center().y - (size.y + gap + gs.y) / 2.0;
+                let r = Rect::from_min_size(pos2(area.center().x - size.x / 2.0, top), size);
+                (r, pos2(area.center().x - gs.x / 2.0, r.bottom() + gap))
+            } else {
+                let left = (area.center().x - (size.x + 8.0 + gs.x) / 2.0).max(area.left());
+                let r = Rect::from_min_size(pos2(left, area.center().y - th / 2.0), size);
+                (r, pos2(r.right() + 8.0, area.center().y - gs.y / 2.0))
+            };
+            let resp = ui
+                .interact(r.expand(4.0), ui.id().with(("switch", cfg.id)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let t = ui.ctx().animate_bool(resp.id, on);
+            let off_col = ui.visuals().widgets.inactive.bg_fill;
+            let track = if st.switch_on.is_some() { lerp_color(off_col, accent, t) } else { off_col };
+            let p = ui.painter_at(area);
+            let round = CornerRadius::same((th / 2.0).round() as u8);
+            p.rect_filled(r, round, track);
+            if !ui.is_enabled() || st.switch_on.is_none() {
+                p.rect_stroke(r, round, ui.visuals().widgets.inactive.fg_stroke, StrokeKind::Inside);
+            }
+            let cx = egui::lerp((r.left() + th / 2.0)..=(r.right() - th / 2.0), t);
+            p.circle_filled(pos2(cx, r.center().y), th / 2.0 - 4.0, Color32::WHITE);
+            p.galley(label_at, galley, ui.visuals().text_color());
+            if resp.clicked() && ui.is_enabled() {
+                let new = !on;
+                st.switch_on = Some(new);
+                send_raw(cfg, &cfg.switch_payload(new), out);
+            }
         }
 
         Kind::Slider => {
