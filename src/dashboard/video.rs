@@ -1,7 +1,8 @@
 //! Video widget: an RTSP camera, an MJPEG stream, or anything ffmpeg can open.
 //! H.264 and MJPEG cameras are decoded built in (see native.rs); the rest by
 //! an `ffmpeg` child process, scaled by ffmpeg to the card's size and read as
-//! raw RGBA frames. The stream runs only while its card is drawn.
+//! raw RGBA frames. The stream runs only while the card's switch is on and the
+//! card is drawn; with it off, "Grab" fetches a single frame.
 
 use super::*;
 use std::io::{BufRead, BufReader, Read};
@@ -78,7 +79,14 @@ pub struct VideoState {
     resize_since: Option<f64>,
     /// When the card was last drawn.
     pub drawn: f64,
+    /// The feed runs. Off (the default) holds no stream, decoder or connection.
+    on: bool,
+    /// Fetching one frame while the feed is off: started at this time.
+    grab: Option<f64>,
 }
+
+/// Longest wait for a grabbed frame (connect, then the first keyframe).
+const GRAB_S: f64 = 25.0;
 
 /// Stop the streams of cards that were not drawn this frame (another
 /// dashboard or tab is showing).
@@ -87,6 +95,7 @@ pub fn sweep(states: &mut HashMap<u64, WState>, now: f64) {
         if let Some(v) = st.video.as_mut() {
             if v.stream.is_some() && now - v.drawn > 0.5 {
                 v.stream = None;
+                v.grab = None;
                 v.big = false;
             }
         }
@@ -294,6 +303,24 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
     if resp.clicked() {
         vs.big = !vs.big;
     }
+    controls(ui, rect, cfg.id, vs, resp.hovered() || resp.contains_pointer(), now);
+    if !vs.on && vs.grab.is_none() {
+        // Off: nothing runs. The last grabbed frame stays on the card.
+        vs.stream = None;
+        vs.resize_since = None;
+        if vs.tex.is_none() {
+            vs.status.clear();
+        }
+        finish(ui, cfg, vs, rect, &p, &resp, true);
+        return;
+    }
+    if vs.grab.is_some_and(|t| now - t > GRAB_S) {
+        vs.stream = None;
+        vs.grab = None;
+        vs.status = "No picture came \u{2013} try again".into();
+        finish(ui, cfg, vs, rect, &p, &resp, true);
+        return;
+    }
     let ppp = ui.ctx().pixels_per_point();
     let want = pixels(if vs.big { vs.big_rect.unwrap_or(rect) } else { rect }, ppp);
 
@@ -323,6 +350,10 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
             // Perhaps not H.264, or no hardware decoder here: software from now on.
             vs.hw_failed = true;
             vs.retry_at = now;
+        } else if vs.grab.is_some() {
+            // A single frame: no retries.
+            vs.grab = None;
+            vs.status = if err.is_empty() { "No picture came".to_string() } else { err };
         } else {
             vs.fails = if frames > 0 { 1 } else { vs.fails + 1 };
             vs.retry_at = now + retry_delay(vs.fails);
@@ -350,8 +381,8 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
             vs.resize_since = None;
         }
     }
-    if vs.stream.is_none() {
-        if now >= vs.retry_at {
+    if vs.stream.is_none() && (vs.on || vs.grab.is_some()) {
+        if now >= vs.retry_at || vs.grab.is_some() {
             let native = !cfg.video_ffmpeg && !cfg.video_hw && vs.native_failed.is_none() && super::native::can_try(&url);
             let hw = cfg.video_hw && !vs.hw_failed;
             let started = if native { spawn_native(ui.ctx(), cfg, &url, key, want, now) } else { spawn(ui.ctx(), cfg, &url, key, want, hw, now) };
@@ -373,11 +404,14 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
                             None => format!("ffmpeg, {how}"),
                         }
                     };
-                    if vs.tex.is_none() {
+                    if vs.grab.is_some() {
+                        vs.status = "Grabbing a frame\u{2026}".into();
+                    } else if vs.tex.is_none() {
                         vs.status = "Connecting\u{2026}".into();
                     }
                 }
                 Err(e) => {
+                    vs.grab = None;
                     vs.fails += 1;
                     vs.retry_at = now + retry_delay(vs.fails).max(10.0);
                     vs.status = match (&vs.native_failed, have_ffmpeg()) {
@@ -393,9 +427,11 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
     }
 
     // New frame to the texture.
+    let mut got = false;
     if let Some(s) = &vs.stream {
         s.shared.seen.store(now.to_bits(), Ordering::Relaxed);
-        if let Some(frame) = s.shared.frame.lock().unwrap().take() {
+        let frame = s.shared.frame.lock().unwrap().take();
+        if let Some(frame) = frame {
             let img = egui::ColorImage::from_rgba_unmultiplied(s.size, &frame);
             match &mut vs.tex {
                 Some(t) => t.set(img, egui::TextureOptions::LINEAR),
@@ -404,17 +440,89 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
             vs.fails = 0;
             vs.native_misses = 0;
             vs.status.clear();
+            got = true;
         }
     }
+    if got && vs.grab.take().is_some() && !vs.on {
+        // Got the frame: let go of the camera.
+        vs.stream = None;
+    }
+    if vs.grab.is_some() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+    }
+    finish(ui, cfg, vs, rect, &p, &resp, !vs.on);
+}
 
-    let draw = |p: &Painter, r: Rect, tex: &egui::TextureHandle| {
-        let ts = tex.size_vec2();
-        let k = (r.width() / ts.x).min(r.height() / ts.y);
-        let dst = Rect::from_center_size(r.center(), ts * k);
-        p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    };
+/// Small on/off switch.
+fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let (r, mut resp) = ui.allocate_exact_size(vec2(30.0, 16.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let track = if *on { ui.visuals().selection.bg_fill } else { Color32::from_gray(if resp.hovered() { 95 } else { 75 }) };
+    ui.painter().rect_filled(r, CornerRadius::same(8), track);
+    let x = egui::lerp((r.left() + 8.0)..=(r.right() - 8.0), t);
+    ui.painter().circle_filled(pos2(x, r.center().y), 6.0, Color32::from_gray(240));
+    resp
+}
+
+/// The feed switch and "Grab", bottom left on the card: always while the
+/// feed is off, on hover while it runs.
+fn controls(ui: &mut egui::Ui, rect: Rect, id: u64, vs: &mut VideoState, hovered: bool, now: f64) {
+    if (vs.on && !hovered && vs.grab.is_none()) || rect.height() < 40.0 || rect.width() < 80.0 {
+        return;
+    }
+    let area = Rect::from_min_size(rect.left_bottom() + vec2(6.0, -28.0), vec2(rect.width() - 12.0, 22.0));
+    let mut bar = ui.new_child(egui::UiBuilder::new().id_salt(("video-ctl", id)).max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let bg = bar.painter().add(Shape::Noop);
+    bar.add_space(6.0);
+    let was = vs.on;
+    toggle(&mut bar, &mut vs.on).on_hover_text(if vs.on { "Feed on \u{2013} click to stop it" } else { "Feed off \u{2013} click to start it" });
+    bar.label(egui::RichText::new(if vs.on { "On" } else { "Off" }).size(11.0).color(Color32::from_gray(220)));
+    if !vs.on {
+        let busy = vs.grab.is_some();
+        let b = bar
+            .add_enabled(!busy, egui::Button::new(egui::RichText::new(if busy { "Grabbing\u{2026}" } else { "Grab frame" }).size(11.0)).small())
+            .on_hover_text("Fetch and show a single frame");
+        if b.clicked() {
+            vs.grab = Some(now);
+            vs.retry_at = now;
+        }
+    }
+    bar.add_space(6.0);
+    let used = Rect::from_min_max(area.min, pos2(bar.min_rect().right(), area.bottom()));
+    bar.painter().set(bg, Shape::rect_filled(used, CornerRadius::same(11), Color32::from_black_alpha(170)));
+    if was != vs.on {
+        vs.stream = None;
+        vs.grab = None;
+        vs.retry_at = now;
+        vs.fails = 0;
+        vs.status.clear();
+        if !vs.on {
+            // Off: let go of everything, the picture too.
+            vs.tex = None;
+            vs.big = false;
+        }
+    }
+}
+
+fn draw_tex(p: &Painter, r: Rect, tex: &egui::TextureHandle) {
+    let ts = tex.size_vec2();
+    let k = (r.width() / ts.x).min(r.height() / ts.y);
+    let dst = Rect::from_center_size(r.center(), ts * k);
+    p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+}
+
+/// The picture, status, hover text and large view.
+fn finish(ui: &mut egui::Ui, cfg: &WidgetCfg, vs: &mut VideoState, rect: Rect, p: &Painter, resp: &egui::Response, off: bool) {
+
     if let Some(t) = &vs.tex {
-        draw(&p, rect, t);
+        draw_tex(p, rect, t);
+    } else if off && vs.status.is_empty() && vs.grab.is_none() {
+        let weak = ui.visuals().weak_text_color();
+        p.text(rect.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, "Feed off", FontId::proportional(13.0), weak);
     }
     if !vs.status.is_empty() {
         let font = FontId::proportional(11.0);
@@ -425,11 +533,12 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
     }
     if resp.hovered() {
         let click = if vs.big { "Click to close the large view" } else { "Click to view large" };
+        let click = if off && vs.tex.is_some() { format!("{click}\nFeed off \u{2013} showing a grabbed frame") } else { click.to_string() };
         let decoder = match &vs.stream {
             Some(s) if s.child.is_none() => s.shared.decoder.lock().unwrap().clone(),
             _ => vs.decoder.clone(),
         };
-        resp.on_hover_text(if decoder.is_empty() { click.to_string() } else { format!("{click}\nDecoding: {decoder}") });
+        resp.clone().on_hover_text(if decoder.is_empty() { click } else { format!("{click}\nDecoding: {decoder}") });
     }
 
     if vs.big {
@@ -445,7 +554,7 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
                 let (r, _) = ui.allocate_exact_size(ui.available_size().max(vec2(160.0, 90.0)), Sense::hover());
                 ui.painter().rect_filled(r, 0.0, Color32::BLACK);
                 if let Some(t) = &tex {
-                    draw(ui.painter(), r, t);
+                    draw_tex(ui.painter(), r, t);
                 }
                 big_rect = Some(r);
             });
@@ -556,5 +665,74 @@ mod tests {
         assert_eq!(redact("rtsp://cam/x@y"), "rtsp://cam/x@y");
         assert_eq!(strip_password("http://user@cam/"), "http://user@cam/");
         assert_eq!(pixels(Rect::from_min_size(pos2(0.0, 0.0), vec2(301.0, 3000.0)), 1.0)[1], 1080);
+    }
+
+    /// Drives a card headless against a camera named by CAM_URL (manual check).
+    #[test]
+    #[ignore]
+    fn switch_and_grab() {
+        let url = std::env::var("CAM_URL").unwrap();
+        let ctx = egui::Context::default();
+        let mut cfg = WidgetCfg::new(Kind::Video, 7);
+        cfg.video_url = url;
+        let mut st = WState::default();
+        let mut area = Rect::NOTHING;
+        let mut frame = |st: &mut WState, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    area = ui.available_rect_before_wrap();
+                    show(ui, &cfg, st, crate::util::now());
+                });
+            });
+            area
+        };
+        let click = |p: Pos2| {
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ]
+        };
+        let wait = |st: &mut WState, frame: &mut dyn FnMut(&mut WState, Vec<egui::Event>) -> Rect, what: &str, cond: &dyn Fn(&VideoState) -> bool| {
+            for _ in 0..300 {
+                frame(st, vec![]);
+                if cond(st.video.as_ref().unwrap()) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("timed out: {what}; status {:?}", st.video.as_ref().unwrap().status);
+        };
+        let r = frame(&mut st, vec![]);
+        frame(&mut st, vec![]);
+        let v = st.video.as_ref().unwrap();
+        assert!(!v.on && v.stream.is_none() && v.tex.is_none(), "starts off, idle");
+        let toggle_at = r.left_bottom() + vec2(6.0 + 6.0 + 15.0, -17.0);
+        let grab_at = r.left_bottom() + vec2(110.0, -17.0);
+        // Grab one frame.
+        frame(&mut st, click(grab_at));
+        frame(&mut st, vec![]);
+        assert!(st.video.as_ref().unwrap().grab.is_some(), "grab started");
+        wait(&mut st, &mut frame, "grabbed frame", &|v| v.tex.is_some() && v.grab.is_none());
+        let v = st.video.as_ref().unwrap();
+        assert!(v.stream.is_none(), "released after the grab");
+        eprintln!("grab ok: {:?}", v.tex.as_ref().unwrap().size());
+        // Switch on: frames keep coming.
+        frame(&mut st, click(toggle_at));
+        frame(&mut st, vec![]);
+        assert!(st.video.as_ref().unwrap().on, "switched on");
+        wait(&mut st, &mut frame, "stream", &|v| v.stream.as_ref().is_some_and(|s| s.shared.frames.load(Ordering::Relaxed) > 5));
+        let shared = st.video.as_ref().unwrap().stream.as_ref().unwrap().shared.clone();
+        // Hover so the switch shows, then switch off.
+        frame(&mut st, vec![egui::Event::PointerMoved(toggle_at)]);
+        frame(&mut st, click(toggle_at));
+        frame(&mut st, vec![]);
+        let v = st.video.as_ref().unwrap();
+        assert!(!v.on && v.stream.is_none() && v.tex.is_none(), "off releases all");
+        assert!(shared.stop.load(Ordering::Relaxed));
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert_eq!(Arc::strong_count(&shared), 1, "decoder thread gone");
+        eprintln!("switch ok");
     }
 }

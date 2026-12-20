@@ -2978,43 +2978,124 @@ fn meter_marks(int_scale: bool, lo: f64, hi: f64, ticks: u32, minor: u32) -> (Ve
     (marks, step)
 }
 
+/// Where the dial of a panel meter goes inside its face.
+struct Dial {
+    pivot: Pos2,
+    radius: f32,
+    font: f32,
+    major_len: f32,
+    /// The pivot is below the face (wide or short faces): only the top of the
+    /// swing shows, as on edgewise panel meters.
+    hidden: bool,
+}
+
+const METER_HALF: f32 = 50.0 * std::f32::consts::PI / 180.0; // the scale spans 100°
+
+impl Dial {
+    fn font(h: f32) -> f32 {
+        (h * 0.08).clamp(8.0, 13.0)
+    }
+    /// Low faces leave the numbers out: ticks only.
+    fn labels(h: f32) -> bool {
+        h >= 40.0
+    }
+    /// Room above the scale line for the ticks and their numbers.
+    fn top_pad(h: f32, font: f32, major_len: f32) -> f32 {
+        if Self::labels(h) { major_len + font * 1.7 } else { major_len + 3.0 }
+    }
+    /// Radius with the pivot inside the face, and with it hidden below.
+    fn radii(h: f32, font: f32, major_len: f32) -> (f32, f32) {
+        let top = Self::top_pad(h, font, major_len);
+        let below = if Self::labels(h) { font * 1.6 } else { h * 0.3 };
+        (h * 0.93 - top, (h - top - below) / (1.0 - METER_HALF.cos()))
+    }
+    fn major_len(h: f32) -> f32 {
+        (h * 0.07).max(if Self::labels(h) { 4.0 } else { 3.0 })
+    }
+    /// Face width a dial as large as this height allows needs.
+    fn width_for(h: f32, label_w: f32) -> f32 {
+        let (font, major_len) = (Self::font(h), Self::major_len(h));
+        let (vis, hid) = Self::radii(h, font, major_len);
+        let (font, label_w) = if Self::labels(h) { (font, label_w) } else { (0.0, 0.0) };
+        2.0 * ((vis.max(hid) + major_len + font * 0.75) * METER_HALF.sin() + label_w / 2.0 + 4.0)
+    }
+    fn new(face: Rect, label_w: f32) -> Self {
+        let h = face.height();
+        let (font, major_len) = (Self::font(h), Self::major_len(h));
+        let (r_vis, r_hid) = Self::radii(h, font, major_len);
+        let (lf, label_w) = if Self::labels(h) { (font, label_w) } else { (0.0, 0.0) };
+        let r_w = (face.width() / 2.0 - label_w / 2.0 - 4.0) / METER_HALF.sin() - major_len - lf * 0.75;
+        // Room for a clearly larger dial than the pivot-inside one: hide the pivot.
+        let hidden = r_w.min(r_hid) > r_vis * 1.15;
+        let (radius, pivot_y) = if hidden {
+            let r = r_w.min(r_hid);
+            (r, face.top() + Self::top_pad(h, font, major_len) + r)
+        } else {
+            (r_vis.min(r_w).max(8.0), face.bottom() - h * 0.07)
+        };
+        Dial { pivot: pos2(face.center().x, pivot_y), radius, font, major_len, hidden }
+    }
+}
+
 /// Classic moving-coil panel meter. `needle` is 0..1 along the scale.
 fn draw_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val: Option<f64>, needle: f32) {
     let (lo, hi) = cfg.range();
     let zones = parse_zones(&cfg.zones);
-    let value_h = 22.0;
-    let face = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - value_h)).shrink(3.0);
-    if face.height() < 40.0 || face.width() < 60.0 {
-        return;
-    }
     let paper = Color32::from_rgb(0xf3, 0xee, 0xdf);
     let ink = Color32::from_rgb(0x26, 0x26, 0x26);
-    p.rect_filled(face, CornerRadius::same(6), paper);
-    p.rect_stroke(face, CornerRadius::same(6), Stroke::new(3.0_f32, Color32::from_rgb(0x2a, 0x2a, 0x2a)), StrokeKind::Outside);
-
-    let font = (face.height() * 0.08).clamp(8.0, 13.0);
-    let half = 50f32.to_radians(); // the scale spans 100°
-    let pivot = pos2(face.center().x, face.bottom() - face.height() * 0.07);
-    let major_len = (face.height() * 0.07).max(4.0);
-    let r_by_h = pivot.y - face.top() - major_len - font * 1.7;
-    // The end labels sit beyond the ticks at ±50°: keep them on the dial.
     let ticks = cfg.ticks.clamp(1, 20);
     let minor = cfg.minor_ticks.min(10);
     let (marks, step) = meter_marks(cfg.int_scale, lo, hi, ticks, minor);
-    let label_w = [lo, hi]
-        .iter()
-        .map(|&v| p.layout_no_wrap(tick_label(v, step), FontId::proportional(font), ink).size().x)
-        .fold(0.0f32, f32::max);
-    let r_by_w = (face.width() / 2.0 - label_w / 2.0 - 4.0) / half.sin() - major_len - font * 0.75;
-    let radius = r_by_h.min(r_by_w).max(15.0);
-    let ang = |f: f32| -std::f32::consts::FRAC_PI_2 - half + 2.0 * half * f;
+    let label_w_at = |font: f32| {
+        [lo, hi]
+            .iter()
+            .map(|&v| p.layout_no_wrap(tick_label(v, step), FontId::proportional(font), ink).size().x)
+            .fold(0.0f32, f32::max)
+    };
+    let (text, color) = match val {
+        Some(v) => (measure_string(cfg, v), zone_at(&zones, v).unwrap_or(vis.strong_text_color())),
+        None => ("\u{2014}".into(), vis.weak_text_color()),
+    };
+
+    // Layouts: value under the dial (roomy cards), beside it (wide, low
+    // cards) or in the face's corner (small cards).
+    enum Value {
+        Under,
+        Beside(Rect),
+        Corner,
+    }
+    let full = rect.shrink(3.0);
+    let (face, value) = if rect.width() > rect.height() * 2.4 && full.height() >= 20.0 {
+        let need = Dial::width_for(full.height(), label_w_at(Dial::font(full.height())));
+        let face_w = need.min(full.width() * 0.62).max(full.height() * 1.6);
+        let face = Rect::from_min_size(full.min, vec2(face_w, full.height()));
+        (face, Value::Beside(Rect::from_min_max(pos2(face.right() + 6.0, rect.top()), rect.max)))
+    } else if rect.height() >= 96.0 {
+        (Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 22.0)).shrink(3.0), Value::Under)
+    } else {
+        (full, Value::Corner)
+    };
+    if face.height() < 20.0 || face.width() < 40.0 {
+        p.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional((rect.height() * 0.5).clamp(10.0, 16.0)), color);
+        return;
+    }
+    p.rect_filled(face, CornerRadius::same(6), paper);
+    p.rect_stroke(face, CornerRadius::same(6), Stroke::new(3.0_f32, Color32::from_rgb(0x2a, 0x2a, 0x2a)), StrokeKind::Outside);
+
+    let d = Dial::new(face, label_w_at(Dial::font(face.height())));
+    let (pivot, radius, font, major_len) = (d.pivot, d.radius, d.font, d.major_len);
+    // A hidden pivot must not draw outside the face.
+    let card = p;
+    let p = &p.with_clip_rect(face.intersect(p.clip_rect()));
+    let labels = Dial::labels(face.height());
+    let ang = |f: f32| -std::f32::consts::FRAC_PI_2 - METER_HALF + 2.0 * METER_HALF * f;
     let at = |f: f32, r: f32| pivot + vec2(ang(f).cos(), ang(f).sin()) * r;
     let arc = |f0: f32, f1: f32, r: f32| -> Vec<Pos2> {
         (0..=40).map(|i| at(f0 + (f1 - f0) * i as f32 / 40.0, r)).collect()
     };
 
     // Colored zone bands just inside the scale line.
-    let band_w = (radius * 0.07).max(3.0);
+    let band_w = (radius * 0.07).clamp(3.0, 9.0);
     for (a, b, c) in &zones {
         let fa = ((a.max(lo) - lo) / (hi - lo)) as f32;
         let fb = ((b.min(hi) - lo) / (hi - lo)) as f32;
@@ -3029,7 +3110,7 @@ fn draw_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val
         let f = ((v - lo) / (hi - lo)) as f32;
         let (len, w) = if major { (major_len, 1.6_f32) } else { (major_len * 0.5, 1.0_f32) };
         p.line_segment([at(f, radius), at(f, radius + len)], Stroke::new(w, ink));
-        if major {
+        if major && labels {
             p.text(at(f, radius + major_len + font * 0.75), Align2::CENTER_CENTER, tick_label(v, step), FontId::proportional(font), ink);
         }
     }
@@ -3038,35 +3119,46 @@ fn draw_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val
         let f0 = (-lo / (hi - lo)) as f32;
         p.line_segment([at(f0, radius - band_w - 2.0), at(f0, radius + major_len * 1.25)], Stroke::new(2.6_f32, ink));
         let on_major = marks.iter().any(|&(v, major)| major && v.abs() < step * 1e-6);
-        if !on_major {
+        if !on_major && labels {
             p.text(at(f0, radius + major_len * 1.25 + font * 0.75), Align2::CENTER_CENTER, "0", FontId::proportional(font), ink);
         }
     }
 
     // Big unit letter on the dial.
     if !cfg.unit.trim().is_empty() {
-        p.text(
-            pos2(pivot.x, pivot.y - radius * 0.42),
-            Align2::CENTER_CENTER,
-            cfg.unit.trim(),
-            FontId::proportional((radius * 0.26).clamp(10.0, 48.0)),
-            ink.gamma_multiply(0.7),
-        );
+        let size = (radius * 0.26).clamp(10.0, 48.0).min(face.height() * 0.3);
+        let y = (pivot.y - radius * 0.42).min(face.bottom() - size * 0.6 - 3.0);
+        p.text(pos2(pivot.x, y), Align2::CENTER_CENTER, cfg.unit.trim(), FontId::proportional(size), ink.gamma_multiply(0.7));
     }
 
-    // Needle with a counterweight and pivot cap.
+    // Needle, with a counterweight and pivot cap when the pivot shows.
     let red = Color32::from_rgb(0xc8, 0x1e, 0x1e);
     let tip = at(needle, radius * 1.03);
     let tail = at(needle, -radius * 0.08);
-    p.line_segment([tail, tip], Stroke::new(2.0_f32, red));
-    p.circle_filled(pivot, (radius * 0.05).max(3.0), Color32::from_rgb(0x30, 0x30, 0x30));
+    p.line_segment([tail, tip], Stroke::new(if d.hidden { 1.6_f32 } else { 2.0 }, red));
+    if !d.hidden {
+        p.circle_filled(pivot, (radius * 0.05).max(3.0), Color32::from_rgb(0x30, 0x30, 0x30));
+    }
 
-    // Exact value under the dial.
-    let (text, color) = match val {
-        Some(v) => (measure_string(cfg, v), zone_at(&zones, v).unwrap_or(vis.strong_text_color())),
-        None => ("\u{2014}".into(), vis.weak_text_color()),
-    };
-    p.text(pos2(rect.center().x, rect.bottom() - 1.0), Align2::CENTER_BOTTOM, text, FontId::proportional(16.0), color);
+    // Exact value.
+    match value {
+        Value::Under => {
+            card.text(pos2(rect.center().x, rect.bottom() - 1.0), Align2::CENTER_BOTTOM, text, FontId::proportional(16.0), color);
+        }
+        Value::Beside(r) => {
+            let p = card.with_clip_rect(r.intersect(card.clip_rect()));
+            let size = (r.height() * 0.4).clamp(12.0, 28.0);
+            let g = p.layout_no_wrap(text.clone(), FontId::proportional(size), color);
+            let size = if g.size().x > r.width() - 4.0 { (size * (r.width() - 4.0) / g.size().x).max(9.0) } else { size };
+            p.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(size), color);
+        }
+        Value::Corner => {
+            // On the paper: dark ink unless a zone colours it.
+            let c = val.and_then(|v| zone_at(&zones, v)).unwrap_or(ink);
+            let size = (face.height() * 0.2).clamp(9.0, 14.0);
+            p.text(face.right_bottom() - vec2(5.0, 3.0), Align2::RIGHT_BOTTOM, text, FontId::proportional(size), c);
+        }
+    }
 }
 
 /// Bits a..g of a 7-segment digit (a = top, then clockwise, g = middle).
@@ -3435,17 +3527,51 @@ fn draw_digital(p: &Painter, rect: Rect, cfg: &WidgetCfg, st: &WState, val: Opti
         None => ("----".to_string(), cfg.unit.trim().to_string()),
     };
 
-    let minmax_h = if cfg.show_minmax { 15.0 } else { 0.0 };
-    let inner = panel.shrink(8.0);
-    let area_h = (inner.height() - minmax_h).max(10.0);
+    let pad = (panel.height() * 0.12).clamp(4.0, 8.0);
+    let inner = panel.shrink(pad);
     let cells = num.chars().filter(|c| *c != '.').count() as f32;
     let dots = num.chars().filter(|c| *c == '.').count() as f32;
     let unit_chars = unit.chars().count() as f32;
     // Width per unit of digit height: digit cell, decimal point, unit text.
     let per_h = cells * 0.62 + dots * 0.22 + if unit_chars > 0.0 { 0.15 + unit_chars * 0.33 } else { 0.0 };
-    let h = (area_h * 0.85).min(inner.width() / per_h.max(0.5)).max(8.0);
-    let mut x = inner.center().x - per_h * h / 2.0;
-    let top = inner.top() + (area_h - h) / 2.0;
+    let digit_h = |w: f32, h: f32| (h * 0.92).min(w / per_h.max(0.5)).max(6.0);
+
+    // Min and max go under the digits, or beside them when that leaves the
+    // digits larger (low cards), or nowhere when there is no room at all.
+    let mm_font = FontId::monospace(10.5);
+    let minmax = match (cfg.show_minmax, st.vmin, st.vmax) {
+        (true, Some(a), Some(b)) => Some((measure_string(cfg, a), measure_string(cfg, b))),
+        _ => None,
+    };
+    let mm_w = minmax.as_ref().map_or(0.0, |(a, b)| {
+        let w = |t: &str| p.layout_no_wrap(format!("max {t}"), mm_font.clone(), Color32::WHITE).size().x;
+        w(a).max(w(b))
+    });
+    let reserve_under = cfg.show_minmax as u8 as f32 * 15.0;
+    let under_h = digit_h(inner.width(), inner.height() - reserve_under);
+    let beside_h = digit_h(inner.width() - mm_w - 10.0, inner.height());
+    #[derive(PartialEq)]
+    enum Mm {
+        Under,
+        Beside,
+        Hidden,
+    }
+    let mm = if !cfg.show_minmax {
+        Mm::Hidden
+    } else if inner.height() - reserve_under >= 16.0 && under_h >= beside_h * 0.8 {
+        Mm::Under
+    } else if inner.height() >= 26.0 && inner.width() - mm_w - 10.0 > per_h * 10.0 {
+        Mm::Beside
+    } else {
+        Mm::Hidden
+    };
+    let (digits, h) = match mm {
+        Mm::Under => (Rect::from_min_max(inner.min, pos2(inner.right(), inner.bottom() - reserve_under)), under_h),
+        Mm::Beside => (Rect::from_min_max(inner.min, pos2(inner.right() - mm_w - 10.0, inner.bottom())), beside_h),
+        Mm::Hidden => (inner, digit_h(inner.width(), inner.height())),
+    };
+    let mut x = digits.center().x - per_h * h / 2.0;
+    let top = digits.center().y - h / 2.0;
     for c in num.chars() {
         if c == '.' {
             let d = h * 0.12;
@@ -3459,15 +3585,18 @@ fn draw_digital(p: &Painter, rect: Rect, cfg: &WidgetCfg, st: &WState, val: Opti
     if unit_chars > 0.0 {
         p.text(pos2(x + 0.15 * h, top + h), Align2::LEFT_BOTTOM, unit, FontId::proportional(h * 0.5), lit);
     }
-    if cfg.show_minmax {
-        if let (Some(a), Some(b)) = (st.vmin, st.vmax) {
-            p.text(
-                pos2(panel.center().x, panel.bottom() - 4.0),
-                Align2::CENTER_BOTTOM,
-                format!("min {}   max {}", measure_string(cfg, a), measure_string(cfg, b)),
-                FontId::monospace(10.5),
-                Color32::from_gray(150),
-            );
+    if let Some((a, b)) = minmax {
+        let grey = Color32::from_gray(150);
+        match mm {
+            Mm::Under => {
+                p.text(pos2(panel.center().x, panel.bottom() - 4.0), Align2::CENTER_BOTTOM, format!("min {a}   max {b}"), mm_font, grey);
+            }
+            Mm::Beside => {
+                let x = inner.right();
+                p.text(pos2(x, inner.center().y - 1.0), Align2::RIGHT_BOTTOM, format!("min {a}"), mm_font.clone(), grey);
+                p.text(pos2(x, inner.center().y + 1.0), Align2::RIGHT_TOP, format!("max {b}"), mm_font, grey);
+            }
+            Mm::Hidden => {}
         }
     }
 }
@@ -3509,11 +3638,19 @@ fn draw_bar_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg,
         None => ("\u{2014}".into(), vis.weak_text_color()),
     };
     let text_size = (rect.height() * 0.18).clamp(14.0, 26.0);
-    p.text(pos2(rect.center().x, rect.top()), Align2::CENTER_TOP, text, FontId::proportional(text_size), color);
+    // Horizontal bars: readout, bar and scale as one block, centred.
+    let bar_h_for = |area_h: f32| (area_h - 14.0).clamp(8.0, 48.0);
+    let top = if cfg.vertical {
+        rect.top()
+    } else {
+        let block = text_size + 6.0 + bar_h_for(rect.height() - text_size - 6.0) + 14.0;
+        rect.top() + ((rect.height() - block) / 2.0).max(0.0)
+    };
+    p.text(pos2(rect.center().x, top), Align2::CENTER_TOP, text, FontId::proportional(text_size), color);
 
     let small = FontId::proportional(10.0);
     let weak = vis.weak_text_color();
-    let area = Rect::from_min_max(pos2(rect.left(), rect.top() + text_size + 6.0), rect.max);
+    let area = Rect::from_min_max(pos2(rect.left(), top + text_size + 6.0), rect.max);
     if area.height() < 12.0 {
         return;
     }
@@ -3534,7 +3671,7 @@ fn draw_bar_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg,
         p.text(pos2(bar.right() + 4.0, bar.top()), Align2::LEFT_TOP, fmt_num(hi, -1), small.clone(), weak);
         p.text(pos2(bar.right() + 4.0, bar.bottom()), Align2::LEFT_BOTTOM, fmt_num(lo, -1), small, weak);
     } else {
-        let bar_h = (area.height() - 14.0).clamp(8.0, 34.0);
+        let bar_h = bar_h_for(area.height());
         let bar = Rect::from_min_size(pos2(area.left() + 2.0, area.top()), vec2(area.width() - 4.0, bar_h));
         let sw = (bar.width() - gap * (n - 1) as f32) / n as f32;
         for i in 0..n {
