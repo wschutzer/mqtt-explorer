@@ -303,7 +303,6 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
     if resp.clicked() {
         vs.big = !vs.big;
     }
-    controls(ui, rect, cfg.id, vs, resp.hovered() || resp.contains_pointer(), now);
     if !vs.on && vs.grab.is_none() {
         // Off: nothing runs. The last grabbed frame stays on the card.
         vs.stream = None;
@@ -311,14 +310,14 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
         if vs.tex.is_none() {
             vs.status.clear();
         }
-        finish(ui, cfg, vs, rect, &p, &resp, true);
+        finish(ui, cfg, vs, rect, &p, &resp, true, now);
         return;
     }
     if vs.grab.is_some_and(|t| now - t > GRAB_S) {
         vs.stream = None;
         vs.grab = None;
         vs.status = "No picture came \u{2013} try again".into();
-        finish(ui, cfg, vs, rect, &p, &resp, true);
+        finish(ui, cfg, vs, rect, &p, &resp, true, now);
         return;
     }
     let ppp = ui.ctx().pixels_per_point();
@@ -450,7 +449,7 @@ pub fn show(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, now: f64) {
     if vs.grab.is_some() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
     }
-    finish(ui, cfg, vs, rect, &p, &resp, !vs.on);
+    finish(ui, cfg, vs, rect, &p, &resp, !vs.on, now);
 }
 
 /// Small on/off switch.
@@ -489,12 +488,14 @@ fn controls(ui: &mut egui::Ui, rect: Rect, id: u64, vs: &mut VideoState, hovered
         if b.clicked() {
             vs.grab = Some(now);
             vs.retry_at = now;
+            ui.ctx().request_repaint();
         }
     }
     bar.add_space(6.0);
     let used = Rect::from_min_max(area.min, pos2(bar.min_rect().right(), area.bottom()));
     bar.painter().set(bg, Shape::rect_filled(used, CornerRadius::same(11), Color32::from_black_alpha(170)));
     if was != vs.on {
+        ui.ctx().request_repaint();
         vs.stream = None;
         vs.grab = None;
         vs.retry_at = now;
@@ -516,8 +517,8 @@ fn draw_tex(p: &Painter, r: Rect, tex: &egui::TextureHandle) {
 }
 
 /// The picture, status, hover text and large view.
-fn finish(ui: &mut egui::Ui, cfg: &WidgetCfg, vs: &mut VideoState, rect: Rect, p: &Painter, resp: &egui::Response, off: bool) {
-
+#[allow(clippy::too_many_arguments)]
+fn finish(ui: &mut egui::Ui, cfg: &WidgetCfg, vs: &mut VideoState, rect: Rect, p: &Painter, resp: &egui::Response, off: bool, now: f64) {
     if let Some(t) = &vs.tex {
         draw_tex(p, rect, t);
     } else if off && vs.status.is_empty() && vs.grab.is_none() {
@@ -531,6 +532,8 @@ fn finish(ui: &mut egui::Ui, cfg: &WidgetCfg, vs: &mut VideoState, rect: Rect, p
         p.rect_filled(box_, CornerRadius::same(4), Color32::from_black_alpha(170));
         p.galley(box_.min + vec2(6.0, 4.0), g, Color32::from_gray(220));
     }
+    // Last, so the picture never covers them.
+    controls(ui, rect, cfg.id, vs, resp.hovered() || resp.contains_pointer(), now);
     if resp.hovered() {
         let click = if vs.big { "Click to close the large view" } else { "Click to view large" };
         let click = if off && vs.tex.is_some() { format!("{click}\nFeed off \u{2013} showing a grabbed frame") } else { click.to_string() };
