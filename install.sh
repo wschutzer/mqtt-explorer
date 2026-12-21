@@ -20,6 +20,12 @@ BIN="$PREFIX/bin"; APPS="$PREFIX/share/applications"; ICONS="$PREFIX/share/icons
 DOCS="$PREFIX/share/doc/mqtt-explorer"
 
 if [ "$UNINSTALL" = 1 ]; then
+  # The background recorder (History tab), if it was turned on.
+  if [ "$PREFIX" = "$HOME/.local" ] && command -v systemctl >/dev/null; then
+    systemctl --user disable --now mqtt-explorer-recorder.service 2>/dev/null || true
+    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/mqtt-explorer-recorder.service"
+    systemctl --user daemon-reload 2>/dev/null || true
+  fi
   rm -f "$BIN/mqtt-explorer" "$APPS/mqtt-explorer.desktop" "$ICONS/mqtt-explorer.svg"
   rm -rf "$DOCS"
   echo "Removed MQTT Explorer from $PREFIX (settings in ~/.config/mqtt-explorer were kept)."
@@ -47,6 +53,8 @@ install -Dm644 packaging/mqtt-explorer.svg "$ICONS/mqtt-explorer.svg"
 rm -rf "$DOCS"
 install -d "$DOCS"
 install -m644 docs/*.md "$DOCS/"
+# A running background recorder carries on with the new program.
+[ "$PREFIX" = "$HOME/.local" ] && command -v systemctl >/dev/null && systemctl --user try-restart mqtt-explorer-recorder.service 2>/dev/null || true
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$APPS" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$PREFIX/share/icons/hicolor" 2>/dev/null || true
 echo "Installed $BIN/mqtt-explorer, the manual ($DOCS) and a menu entry (Internet / Programming)."

@@ -175,12 +175,14 @@ pub struct Watch {
     pub outbox: Arc<Outbox>,
     /// Anything to watch at all? (The network thread skips the copy if not.)
     pub wanted: Arc<AtomicBool>,
+    /// The background recorder is running: don't record here as well.
+    pub recorder_runs: Arc<AtomicBool>,
 }
 
 impl Watch {
     pub fn start(ctx: egui::Context, history: std::sync::mpsc::Sender<history::Req>) -> Self {
         let (tx, rx) = sync_channel(MAX_QUEUE);
-        let w = Watch { tx, cfg: Arc::default(), board: Arc::default(), outbox: Arc::default(), wanted: Arc::default() };
+        let w = Watch { tx, cfg: Arc::default(), board: Arc::default(), outbox: Arc::default(), wanted: Arc::default(), recorder_runs: Arc::default() };
         let worker = Worker {
             ctx,
             history,
@@ -189,7 +191,8 @@ impl Watch {
             outbox: w.outbox.clone(),
             engine: rules::Engine::default(),
             records: Vec::new(),
-            last_sample: HashMap::new(),
+            sampler: history::Sampler::default(),
+            recorder_runs: w.recorder_runs.clone(),
             recent: HashMap::new(),
             muted: HashMap::new(),
         };
@@ -224,7 +227,8 @@ struct Worker {
     outbox: Arc<Outbox>,
     engine: rules::Engine,
     records: Vec<RecordCfg>,
-    last_sample: HashMap<String, f64>,
+    sampler: history::Sampler,
+    recorder_runs: Arc<AtomicBool>,
     /// Recent firings per rule, for the rate limit.
     recent: HashMap<u64, VecDeque<f64>>,
     /// Rules whose actions are paused by the rate limit (until when).
@@ -283,20 +287,12 @@ impl Worker {
     }
 
     fn record(&mut self, topic: &str, payload: &[u8], retain: bool, ts: f64) {
-        // Retained messages are old news, sent again on every connection.
-        if retain {
+        // The background recorder (recorder.rs) does it while it runs.
+        if self.recorder_runs.load(Ordering::Relaxed) {
             return;
         }
-        for (name, field, rec) in history::recorders(&self.records, topic) {
-            if rec.min_interval > 0.0 && self.last_sample.get(&name).is_some_and(|last| ts - last < rec.min_interval) {
-                continue;
-            }
-            let Some((num, text)) = history::sample_value(field, payload) else { continue };
-            if self.last_sample.len() > 50_000 {
-                self.last_sample.clear();
-            }
-            self.last_sample.insert(name.clone(), ts);
-            let _ = self.history.send(history::Req::Sample { topic: name, ts, num, text });
+        for req in self.sampler.take(&self.records, topic, payload, retain, ts) {
+            let _ = self.history.send(req);
         }
     }
 

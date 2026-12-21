@@ -279,13 +279,15 @@ impl App {
         section(ui, "When");
         egui::Grid::new(("rule-when", id)).num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
             ui.label("Topic");
-            ui.add(TextEdit::singleline(&mut r.topic).hint_text("sensors/+/temperature").desired_width(320.0))
-                .on_hover_text("A topic, or a filter with + and # wildcards: each matching topic is watched on its own.");
+            let resp = ui.add(TextEdit::singleline(&mut r.topic).hint_text("sensors/+/temperature").desired_width(320.0))
+                .on_hover_text("A topic, or a filter with + and # wildcards: each matching topic is watched on its own. Right-click for the example.");
+            crate::util::hint_menu(&resp, &mut r.topic, "sensors/+/temperature");
             ui.end_row();
             if r.cond != Cond::Silent {
                 ui.label("JSON field");
-                ui.add(TextEdit::singleline(&mut r.json_path).hint_text("optional, e.g. temp or sensor.value").desired_width(320.0))
+                let resp = ui.add(TextEdit::singleline(&mut r.json_path).hint_text("optional, e.g. temp or sensor.value").desired_width(320.0))
                     .on_hover_text("For JSON payloads: look at this field. Messages without it are ignored.");
+                crate::util::hint_menu(&resp, &mut r.json_path, "optional, e.g. temp or sensor.value");
                 ui.end_row();
             }
             ui.label("Alert when");
@@ -297,11 +299,13 @@ impl App {
                 });
                 if r.cond.uses_a() {
                     let hint = if r.cond.numeric() { "number" } else { "text" };
-                    ui.add(TextEdit::singleline(&mut r.a).hint_text(hint).desired_width(90.0));
+                    let resp = ui.add(TextEdit::singleline(&mut r.a).hint_text(hint).desired_width(90.0));
+                    crate::util::hint_menu(&resp, &mut r.a, hint);
                 }
                 if r.cond.uses_b() {
                     ui.label("and");
-                    ui.add(TextEdit::singleline(&mut r.b).hint_text("number").desired_width(90.0));
+                    let resp = ui.add(TextEdit::singleline(&mut r.b).hint_text("number").desired_width(90.0));
+                    crate::util::hint_menu(&resp, &mut r.b, "number");
                 }
                 if r.cond == Cond::Silent {
                     ui.add(egui::DragValue::new(&mut r.silent_s).range(1.0..=7.0 * 86400.0).speed(5.0).suffix(" s"));
@@ -312,7 +316,8 @@ impl App {
             if r.cond == Cond::Script {
                 ui.label("Script");
                 ui.vertical(|ui| {
-                    ui.add(TextEdit::multiline(&mut r.script).code_editor().desired_rows(3).desired_width(f32::INFINITY).hint_text("value.temp > 30 && value.hum > 80"));
+                    let resp = ui.add(TextEdit::multiline(&mut r.script).code_editor().desired_rows(3).desired_width(f32::INFINITY).hint_text("value.temp > 30 && value.hum > 80"));
+                    crate::util::hint_menu(&resp, &mut r.script, "value.temp > 30 && value.hum > 80");
                     ui.label(RichText::new("A JavaScript expression; the alert is on while it is true. It sees value (parsed as JSON when it is JSON), msg (the payload text), topic and vars.").weak().small());
                 });
                 ui.end_row();
@@ -345,7 +350,8 @@ impl App {
 
         section(ui, "Alert text");
         let hint = Rule { message: String::new(), ..r.clone() }.template().to_string();
-        ui.add(TextEdit::singleline(&mut r.message).hint_text(hint).desired_width(f32::INFINITY));
+        let resp = ui.add(TextEdit::singleline(&mut r.message).hint_text(hint.as_str()).desired_width(f32::INFINITY));
+        crate::util::hint_menu(&resp, &mut r.message, &hint);
         ui.label(RichText::new("{rule}, {topic}, {value}, {time} and {seconds} (how long it was silent) are filled in.").weak().small());
 
         section(ui, "Then");
@@ -361,7 +367,8 @@ impl App {
         egui::Grid::new(("rule-pub", id)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Publish to");
             ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut r.pub_topic).hint_text("topic (empty = don't publish)").desired_width(260.0));
+                let resp = ui.add(TextEdit::singleline(&mut r.pub_topic).hint_text("topic (empty = don't publish)").desired_width(260.0));
+                crate::util::hint_menu(&resp, &mut r.pub_topic, "topic (empty = don't publish)");
                 egui::ComboBox::from_id_salt(("rule-qos", id)).selected_text(format!("QoS {}", r.pub_qos)).width(60.0).show_ui(ui, |ui| {
                     for q in 0..=2u8 {
                         ui.selectable_value(&mut r.pub_qos, q, format!("QoS {q}"));
@@ -372,11 +379,13 @@ impl App {
             ui.end_row();
             if !r.pub_topic.trim().is_empty() {
                 ui.label("Message");
-                ui.add(TextEdit::singleline(&mut r.pub_payload).hint_text("payload, e.g. {value}").desired_width(320.0));
+                let resp = ui.add(TextEdit::singleline(&mut r.pub_payload).hint_text("payload, e.g. {value}").desired_width(320.0));
+                crate::util::hint_menu(&resp, &mut r.pub_payload, "payload, e.g. {value}");
                 ui.end_row();
                 if !r.cond.momentary() {
                     ui.label("When normal");
-                    ui.add(TextEdit::singleline(&mut r.pub_clear_payload).hint_text("payload when it clears (empty = nothing)").desired_width(320.0));
+                    let resp = ui.add(TextEdit::singleline(&mut r.pub_clear_payload).hint_text("payload when it clears (empty = nothing)").desired_width(320.0));
+                    crate::util::hint_menu(&resp, &mut r.pub_clear_payload, "payload when it clears (empty = nothing)");
                     ui.end_row();
                 }
             }
@@ -387,7 +396,8 @@ impl App {
         }
         ui.add_space(4.0);
         ui.label("Run a command");
-        ui.add(TextEdit::singleline(&mut r.command).code_editor().hint_text("e.g. espeak \"$MQTT_MESSAGE\"").desired_width(f32::INFINITY));
+        let resp = ui.add(TextEdit::singleline(&mut r.command).code_editor().hint_text("e.g. espeak \"$MQTT_MESSAGE\"").desired_width(f32::INFINITY));
+        crate::util::hint_menu(&resp, &mut r.command, "e.g. espeak \"$MQTT_MESSAGE\"");
         if !r.command.trim().is_empty() {
             if !r.cond.momentary() {
                 ui.checkbox(&mut r.command_clear, "also when it is back to normal (MQTT_EVENT=cleared)");

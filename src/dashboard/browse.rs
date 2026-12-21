@@ -286,7 +286,8 @@ fn body(ui: &mut egui::Ui, b: &mut Browser, url: &mut String, now: f64) {
     egui::Grid::new("cam-login").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
         ui.label("Camera");
         ui.horizontal(|ui| {
-            if ui.add(TextEdit::singleline(&mut b.host).hint_text("192.168.1.20").desired_width(170.0)).changed() {
+            let r = ui.add(TextEdit::singleline(&mut b.host).hint_text("192.168.1.20").desired_width(170.0));
+            if crate::util::hint_menu(&r, &mut b.host, "192.168.1.20") || r.changed() {
                 b.xaddr = None;
             }
             ui.label("RTSP port");
@@ -296,6 +297,7 @@ fn body(ui: &mut egui::Ui, b: &mut Browser, url: &mut String, now: f64) {
         ui.label("User");
         ui.horizontal(|ui| {
             let u = ui.add(TextEdit::singleline(&mut b.user).hint_text("admin").desired_width(120.0));
+            crate::util::hint_menu(&u, &mut b.user, "admin");
             ui.label("Password");
             let p = ui.add(TextEdit::singleline(&mut b.pass).password(true).desired_width(140.0));
             if std::mem::take(&mut b.focus_login) {

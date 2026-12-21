@@ -1076,10 +1076,8 @@ impl App {
                             .weak()
                             .size(11.5),
                     );
-                    if ui
-                        .add(TextEdit::multiline(&mut self.cfg.on_connect).code_editor().desired_rows(3).desired_width(f32::INFINITY).hint_text("home/explorer/status=online"))
-                        .changed()
-                    {
+                    let r = ui.add(TextEdit::multiline(&mut self.cfg.on_connect).code_editor().desired_rows(3).desired_width(f32::INFINITY).hint_text("home/explorer/status=online"));
+                    if crate::util::hint_menu(&r, &mut self.cfg.on_connect, "home/explorer/status=online") || r.changed() {
                         self.dirty = true;
                     }
                     if ui.checkbox(&mut self.cfg.on_connect_retain, "Retain these messages").changed() {
@@ -1217,6 +1215,7 @@ impl App {
                     });
                 let w = ui.available_width().max(40.0);
                 let r = ui.add(TextEdit::singleline(&mut self.sub_input).desired_width(w).hint_text("# or sensors/+/temp"));
+                crate::util::hint_menu(&r, &mut self.sub_input, "# or sensors/+/temp");
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if clicked || enter {
                     let f = self.sub_input.trim().to_string();
@@ -1305,8 +1304,15 @@ impl App {
             });
             self.name_w_cache = (gen, widest + 10.0);
         }
-        let room = (full.width() - count_w - time_w).max(0.0);
-        let name_w = self.name_w_cache.1.clamp(80.0, (room - 76.0).max(80.0));
+        // Names are never cut and values get the room they need: when that
+        // is wider than the panel, the list scrolls sideways.
+        let name_w = self.name_w_cache.1.max(80.0);
+        let mono = FontId::monospace(12.5);
+        let glyph = ui.fonts(|f| f.glyph_width(&mono, 'M'));
+        let rows_now = self.tree.rows().to_vec();
+        let longest = rows_now.iter().map(|&i| self.tree.nodes[i].preview.len()).max().unwrap_or(0);
+        let value_w = (longest as f32 * glyph + 12.0).clamp(76.0, 6000.0);
+        let content_w = full.width().max(name_w + 6.0 + value_w + 6.0 + count_w + time_w);
         let cols = move |r: Rect| {
             let a = r.left();
             let n = Rect::from_min_max(pos2(a, r.top()), pos2(a + name_w, r.bottom()));
@@ -1315,21 +1321,8 @@ impl App {
             let t = Rect::from_min_max(pos2(r.right() - time_w, r.top()), r.right_bottom());
             (n, v, c, t)
         };
-        // Header
+        // Header (drawn after the list, which says how far it is scrolled).
         let (hr, _) = ui.allocate_exact_size(vec2(full.width(), ROW_H), Sense::hover());
-        let (n, v, c, t) = cols(hr);
-        let hf = FontId::proportional(13.0);
-        let hc = ui.visuals().strong_text_color();
-        let p = ui.painter();
-        p.text(pos2(n.left() + 4.0, n.center().y), Align2::LEFT_CENTER, "Topic", hf.clone(), hc);
-        p.text(pos2(v.left(), v.center().y), Align2::LEFT_CENTER, "Last value", hf.clone(), hc);
-        if show_count {
-            p.text(pos2(c.right(), c.center().y), Align2::RIGHT_CENTER, "Msgs", hf.clone(), hc);
-        }
-        if show_time {
-            p.text(pos2(t.left(), t.center().y), Align2::LEFT_CENTER, "Last seen", hf, hc);
-        }
-        p.line_segment([hr.left_bottom(), hr.right_bottom()], ui.visuals().widgets.noninteractive.bg_stroke);
 
         let n_rows = self.tree.rows().len();
         let mut toggle = None;
@@ -1338,11 +1331,11 @@ impl App {
         let tree = &mut self.tree;
         let rows = tree.rows().to_vec();
         let selected = self.selected;
-        egui::ScrollArea::both().id_salt("tree").auto_shrink([false; 2]).show_rows(ui, ROW_H, n_rows, |ui, range| {
+        let scrolled = egui::ScrollArea::both().id_salt("tree").auto_shrink([false; 2]).show_rows(ui, ROW_H, n_rows, |ui, range| {
             let vis = ui.visuals().clone();
             for &idx in &rows[range] {
                 let node = &tree.nodes[idx];
-                let (rect, resp) = ui.allocate_exact_size(vec2(full.width().max(ui.available_width()), ROW_H), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(vec2(content_w, ROW_H), Sense::click());
                 let p = ui.painter_at(rect);
                 if selected == Some(idx) {
                     p.rect_filled(rect, 2.0, vis.selection.bg_fill);
@@ -1398,6 +1391,22 @@ impl App {
                 }
             }
         });
+        {
+            let dx = scrolled.state.offset.x;
+            let (n, v, c, t) = cols(Rect::from_min_size(pos2(hr.left() - dx, hr.top()), vec2(content_w, ROW_H)));
+            let hf = FontId::proportional(13.0);
+            let hc = ui.visuals().strong_text_color();
+            let p = ui.painter_at(hr);
+            p.text(pos2(n.left() + 4.0, n.center().y), Align2::LEFT_CENTER, "Topic", hf.clone(), hc);
+            p.text(pos2(v.left(), v.center().y), Align2::LEFT_CENTER, "Last value", hf.clone(), hc);
+            if show_count {
+                p.text(pos2(c.right(), c.center().y), Align2::RIGHT_CENTER, "Msgs", hf.clone(), hc);
+            }
+            if show_time {
+                p.text(pos2(t.left(), t.center().y), Align2::LEFT_CENTER, "Last seen", hf, hc);
+            }
+            p.line_segment([hr.left_bottom(), hr.right_bottom()], ui.visuals().widgets.noninteractive.bg_stroke);
+        }
         if let Some(i) = toggle {
             self.tree.toggle(i);
         }
@@ -1797,6 +1806,7 @@ impl eframe::App for App {
         self.frames += 1;
         self.poll_network(ctx);
         self.sync_watch(ctx);
+        self.poll_recorder();
         self.help_requests(ctx);
 
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| self.tab_bar(ui));

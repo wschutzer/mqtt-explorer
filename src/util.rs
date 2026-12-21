@@ -226,6 +226,115 @@ pub fn parse_color(s: &str) -> Option<[u8; 3]> {
     None
 }
 
+/// Values a text field's grey hint offers to fill in: its example
+/// ("e.g. home/#") or its default ("ON  (received value meaning on)").
+/// Hints that only describe the field ("optional: …", "empty = …") offer none.
+pub fn hint_values(hint: &str) -> Vec<String> {
+    fn cut(s: &str) -> &str {
+        let mut end = s.len();
+        for stop in ["  ", " (", "\n", " or "] {
+            if let Some(i) = s.find(stop) {
+                end = end.min(i);
+            }
+        }
+        s[..end].trim().trim_end_matches([',', ';']).trim()
+    }
+    const DESCRIBES: [&str; 23] = [
+        "optional", "empty", "shown", "text ", "sent ", "fixed", "one per", "number", "filter", "payload", "topic", "name",
+        "search", "also ", "received=", "{value} is", "{value} =", "markdown", "none", "path=", "the ", "(", "role=",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |v: &str| {
+        let v = v.trim();
+        let lower = v.to_lowercase();
+        if !v.is_empty() && v.chars().count() <= 200 && !lower.starts_with("a ") && !lower.starts_with("an ") && !out.iter().any(|o| o == v) {
+            out.push(v.to_string());
+        }
+    };
+    let lower = hint.to_lowercase();
+    match hint.find("e.g.") {
+        Some(i) => {
+            let before = hint[..i].trim_end();
+            let after = &hint[i + 4..];
+            // "{value} or e.g. X": the part before is a value too.
+            if let Some(b) = before.strip_suffix(" or") {
+                if !DESCRIBES.iter().any(|d| b.to_lowercase().starts_with(d)) {
+                    push(cut(b));
+                }
+            }
+            if let Some(lines) = after.strip_prefix('\n') {
+                // A multi-line example: the lines that follow.
+                let text: Vec<&str> = lines.lines().filter(|l| !l.trim_start().starts_with('(') && !l.contains(" = ")).collect();
+                if text.len() > 1 {
+                    push(&text.join("\n"));
+                } else if let Some(l) = text.first() {
+                    push(cut(l));
+                }
+            } else {
+                // "e.g. %, °C": each is a choice.
+                let line = after.lines().next().unwrap_or("");
+                let end = ["  ", " ("].iter().filter_map(|s| line.find(s)).min().unwrap_or(line.len());
+                for part in line[..end].split(", ") {
+                    push(cut(part));
+                }
+            }
+        }
+        None if !DESCRIBES.iter().any(|d| lower.starts_with(d)) => {
+            let first = cut(hint);
+            push(first);
+            // "# or sensors/+/temp": both.
+            if let Some((_, rest)) = hint.lines().next().unwrap_or("").split_once(" or ") {
+                push(cut(rest));
+            }
+        }
+        None => {}
+    }
+    out
+}
+
+/// A right-click menu on a text field: fill in the hint's example or
+/// default, copy, paste, clear. Returns true if the text changed.
+pub fn hint_menu(resp: &egui::Response, value: &mut String, hint: &str) -> bool {
+    fill_menu(resp, value, &hint_values(hint))
+}
+
+/// The same menu with the values to offer given.
+pub fn fill_menu(resp: &egui::Response, value: &mut String, fills: &[String]) -> bool {
+    if value.is_empty() && !fills.is_empty() && !resp.has_focus() {
+        resp.clone().on_hover_text("Right-click to fill in the example");
+    }
+    let mut changed = false;
+    resp.context_menu(|ui| {
+        for f in fills {
+            let shown: String = f.lines().next().unwrap_or("").chars().take(40).collect();
+            let more = if f.lines().count() > 1 || f.chars().count() > 40 { "\u{2026}" } else { "" };
+            if ui.add_enabled(value != f, egui::Button::new(format!("Use \u{201c}{shown}{more}\u{201d}"))).clicked() {
+                *value = f.clone();
+                changed = true;
+                ui.close();
+            }
+        }
+        if !fills.is_empty() {
+            ui.separator();
+        }
+        if ui.add_enabled(!value.is_empty(), egui::Button::new("Copy")).clicked() {
+            ui.ctx().copy_text(value.clone());
+            ui.close();
+        }
+        if ui.button("Paste").clicked() {
+            resp.request_focus();
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            ui.close();
+        }
+        if ui.add_enabled(!value.is_empty(), egui::Button::new("Clear")).clicked() {
+            value.clear();
+            changed = true;
+            ui.close();
+        }
+    });
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +380,25 @@ mod tests {
         assert_eq!(preview(b"a\nb", 10), "a b");
         assert_eq!(preview("é".repeat(50).as_bytes(), 5), "ééééé\u{2026}");
         assert!(preview(&[0xff, 0xfe], 10).starts_with("<binary>"));
+    }
+
+    #[test]
+    fn hint_fills() {
+        let v = |h: &str| hint_values(h);
+        assert_eq!(v("ON  (received value meaning on)"), ["ON"]);
+        assert_eq!(v("OFF"), ["OFF"]);
+        assert_eq!(v("e.g. home/#  (wildcards allowed)"), ["home/#"]);
+        assert_eq!(v("optional, e.g. sensor.temp or values[0]"), ["sensor.temp"]);
+        assert_eq!(v("# or sensors/+/temp"), ["#", "sensors/+/temp"]);
+        assert_eq!(v("{value} or e.g. {\"level\":{value}}"), ["{value}", "{\"level\":{value}}"]);
+        assert_eq!(v("x, e.g. Time"), ["Time"]);
+        assert_eq!(v("shown after the value, e.g. %, \u{b0}C"), ["%", "\u{b0}C"]);
+        assert_eq!(v("fixed content, e.g. a URL"), Vec::<String>::new());
+        assert_eq!(v("empty = same as state topic"), Vec::<String>::new());
+        assert_eq!(v("optional: name of a dashboard to show as a pop-up"), Vec::<String>::new());
+        assert_eq!(v("received=shown, e.g.\n0=Idle\n1=Running"), ["0=Idle\n1=Running"]);
+        assert_eq!(v("{value} (yyyy-mm-dd)"), ["{value}"]);
+        assert_eq!(v("value > 30 ? 'red' : 'green'"), ["value > 30 ? 'red' : 'green'"]);
+        assert_eq!(v("e.g. All clear (empty = blank)"), ["All clear"]);
     }
 }

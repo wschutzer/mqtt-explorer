@@ -7,13 +7,12 @@ use super::*;
 use crate::history::{self, Pending, Point, Series, TopicInfo};
 use crate::jsonview::JsonDoc;
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 const RANGES: [(&str, f64); 6] = [("1 hour", 3600.0), ("6 hours", 21600.0), ("24 hours", 86400.0), ("7 days", 7.0 * 86400.0), ("30 days", 30.0 * 86400.0), ("1 year", 365.0 * 86400.0)];
 /// The shown span is fetched again this often while it ends "now".
 const REFRESH_S: f64 = 15.0;
 /// Energy meters: readings are kept this long, at most one every this often.
-const METER_DAYS: u32 = 400;
-const METER_INTERVAL: f64 = 300.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -57,6 +56,14 @@ pub struct HistUi {
     /// The chosen topic may be recorded only as fields: once the list is
     /// read, show its first field instead.
     find_field: bool,
+    /// The background recorder (recorder.rs): its status, when it was
+    /// looked at, whether its service file is there / starts at login.
+    rec: crate::recorder::Status,
+    rec_at: f64,
+    rec_unit: (bool, bool),
+    rec_unit_at: f64,
+    rec_job: Option<Arc<Mutex<Option<Result<String, String>>>>>,
+    rec_log: Option<String>,
 }
 
 impl Default for HistUi {
@@ -85,31 +92,97 @@ impl Default for HistUi {
             charts: HashMap::new(),
             meters: HashMap::new(),
             find_field: false,
+            rec: Default::default(),
+            rec_at: f64::NEG_INFINITY,
+            rec_unit: (false, false),
+            rec_unit_at: f64::NEG_INFINITY,
+            rec_job: None,
+            rec_log: None,
         }
     }
 }
 
-/// The recording list the recorder works from: the user's lines, then one
-/// per energy meter (its readings feed the day and month totals).
-pub(super) fn all_records(cfg: &Config) -> Vec<RecordCfg> {
-    let mut v = cfg.records.clone();
-    for w in cfg.dashboards.iter().flat_map(|d| d.widgets.iter()) {
-        if let Some(name) = dashboard::meter_series(w) {
-            let (topic, field) = history::split_series(&name);
-            v.push(RecordCfg {
-                filter: topic.to_string(),
-                fields: field.map(|f| vec![f.to_string()]).unwrap_or_default(),
-                keep_days: METER_DAYS,
-                min_interval: METER_INTERVAL,
-                meter: Some(if w.title.trim().is_empty() { "Energy meter".to_string() } else { w.title.trim().to_string() }),
-                ..Default::default()
+pub(super) use crate::history::{all_records, METER_DAYS, METER_INTERVAL};
+
+impl App {
+    /// Look whether the background recorder runs (every few seconds, when
+    /// the window is drawn anyway): while it does, this window doesn't record.
+    pub(super) fn poll_recorder(&mut self) {
+        let t = now();
+        if t - self.hist_ui.rec_at >= 3.0 {
+            self.hist_ui.rec_at = t;
+            let s = crate::recorder::status();
+            self.watch.recorder_runs.store(s.running, std::sync::atomic::Ordering::Relaxed);
+            self.hist_ui.rec = s;
+        }
+    }
+
+    fn recorder_section(&mut self, ui: &mut egui::Ui) {
+        let h = &mut self.hist_ui;
+        let t = now();
+        if t - h.rec_unit_at >= 15.0 {
+            h.rec_unit_at = t;
+            h.rec_unit = crate::recorder::installed();
+        }
+        let done = h.rec_job.as_ref().and_then(|job| job.lock().unwrap_or_else(|e| e.into_inner()).take());
+        {
+            if let Some(res) = done {
+                h.note = res.unwrap_or_else(|e| format!("The background recorder: {e}"));
+                h.rec_job = None;
+                h.rec_at = f64::NEG_INFINITY;
+                h.rec_unit_at = f64::NEG_INFINITY;
+            }
+        }
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.heading("Background recorder");
+        });
+        let info = |k: &str| h.rec.info.get(k).cloned().unwrap_or_default();
+        if h.rec.running {
+            ui.label(RichText::new("\u{25cf} Recording, also with this window closed").color(Color32::from_rgb(80, 190, 110)));
+            ui.label(RichText::new(format!("{}\n{} values since {}", info("state"), info("values"), info("started"))).weak().small());
+        } else {
+            ui.label(RichText::new("Off: values are recorded only while this window is open.").weak().small());
+        }
+        let busy = h.rec_job.is_some();
+        let mut start: Option<fn() -> Result<String, String>> = None;
+        ui.horizontal_wrapped(|ui| {
+            if h.rec.running || h.rec_unit.1 {
+                if ui.add_enabled(!busy, egui::Button::new("Turn off")).on_hover_text("Stop the service and don't start it at login any more").clicked() {
+                    start = Some(crate::recorder::turn_off);
+                }
+            } else if ui
+                .add_enabled(!busy, egui::Button::new("Turn on"))
+                .on_hover_text("Record with a small program of its own, without a window: a systemd user service that starts at every login, so no value is missed while this window is closed")
+                .clicked()
+            {
+                start = Some(crate::recorder::turn_on);
+            }
+            if (h.rec.running || h.rec_unit.0) && ui.button("Log").on_hover_text("Its last messages (journalctl)").clicked() {
+                h.rec_log = if h.rec_log.is_some() { None } else { Some(crate::recorder::journal()) };
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+        if let Some(f) = start {
+            let slot: Arc<Mutex<Option<Result<String, String>>>> = Arc::default();
+            let s = slot.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let r = f();
+                *s.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                ctx.request_repaint();
+            });
+            h.rec_job = Some(slot);
+        }
+        if let Some(text) = &h.rec_log {
+            egui::ScrollArea::both().id_salt("rec-log").max_height(160.0).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(text).monospace().small()).extend());
             });
         }
     }
-    v
-}
 
-impl App {
     /// Charts set to start with recorded values, and energy meters: ask the
     /// database once, and put the answer in front of the live values.
     pub(super) fn chart_prefill(&mut self) {
@@ -331,6 +404,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let clicked = ui.button("Add").clicked();
                 let resp = ui.add(TextEdit::singleline(&mut h.new_filter).hint_text("home/+/temperature").desired_width(ui.available_width()));
+                crate::util::hint_menu(&resp, &mut h.new_filter, "home/+/temperature");
                 let add = clicked || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
                 let f = h.new_filter.trim().to_string();
                 if add && valid_filter(&f) && !self.cfg.records.iter().any(|r| r.filter.trim() == f) {
@@ -398,6 +472,8 @@ impl App {
                 h.days_at = f64::NEG_INFINITY;
             }
         });
+        self.recorder_section(ui);
+        let h = &mut self.hist_ui;
         if !h.note.is_empty() {
             ui.label(RichText::new(&h.note).weak());
         }
@@ -543,14 +619,20 @@ impl App {
         });
         let mut picked = None;
         let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
+        // The value column is as wide as the longest value (first line), so
+        // long ones scroll sideways rather than being cut.
+        let glyph = ui.fonts(|f| f.glyph_width(&egui::TextStyle::Monospace.resolve(ui.style()), 'M'));
+        let longest = s.latest.iter().map(|(_, v)| v.lines().next().unwrap_or("").len()).max().unwrap_or(0);
+        let value_w = (longest as f32 * glyph + 16.0).clamp(60.0, 8000.0).max(ui.available_width() - 200.0);
+        egui::ScrollArea::horizontal().id_salt(("history-hscroll", &h.topic)).auto_shrink([false; 2]).show(ui, |ui| {
         egui_extras::TableBuilder::new(ui)
-            .id_salt("history-rows")
+            .id_salt(("history-rows", &h.topic))
             .striped(true)
             .resizable(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(egui_extras::Column::initial(190.0).at_least(60.0).clip(true))
-            .column(egui_extras::Column::remainder().at_least(60.0).clip(true))
+            .column(egui_extras::Column::initial(value_w).at_least(60.0).clip(true))
             .auto_shrink([false; 2])
             .header(row_h, |mut hd| {
                 hd.col(|ui| {
@@ -575,6 +657,7 @@ impl App {
                     }
                 });
             });
+        });
         if let Some((ts, v)) = picked {
             h.row = Some((ts, JsonDoc::new(v)));
         }
@@ -628,7 +711,8 @@ fn record_options(ui: &mut egui::Ui, i: usize, r: &mut RecordCfg, seen: &[String
                 if ui.small_button("\u{2716}").on_hover_text("Don't record this field").clicked() {
                     drop = Some(j);
                 }
-                ui.add(TextEdit::singleline(f).hint_text("e.g. temp or sensor.values[0]").desired_width(ui.available_width()));
+                let r = ui.add(TextEdit::singleline(f).hint_text("e.g. temp or sensor.values[0]").desired_width(ui.available_width()));
+                crate::util::hint_menu(&r, f, "e.g. temp or sensor.values[0]");
             });
         });
     }

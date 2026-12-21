@@ -6,12 +6,14 @@
 //!   * Dashboard  - build panels of widgets (buttons, switches, sliders,
 //!                  gauges, charts, ...) bound to MQTT topics.
 //!   * Rules      - alert rules and their alerts (rules.rs, watch.rs).
-//!   * History    - topics recorded to SQLite (history.rs).
+//!   * History    - topics recorded to SQLite (history.rs), also by the
+//!                  background recorder, `--recorder` (recorder.rs).
 //!   * Connection - broker settings and appearance.
 
 mod app;
 mod camera;
 mod popwin;
+mod recorder;
 mod theme;
 mod config;
 mod dashboard;
@@ -33,6 +35,7 @@ fn main() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "--help" || a == "-h") {
         println!(
             "mqtt-explorer {}\n\nMQTT explorer and widget dashboard.\nSettings: {}\n\n\
+             mqtt-explorer --recorder         record the History tab's topics without a window\n\
              mqtt-explorer --docs-html DIR    write the manual as web pages\n\
              mqtt-explorer --scan-cameras     list cameras on the local network\n\
              CAMERA_PASSWORD=... mqtt-explorer --find-streams HOST[:PORT] [USER]",
@@ -42,6 +45,10 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let args: Vec<String> = std::env::args().collect();
+    // The background recorder (History tab), without a window.
+    if args.get(1).map(String::as_str) == Some("--recorder") {
+        std::process::exit(recorder::run());
+    }
     // The manual as web pages.
     if args.get(1).map(String::as_str) == Some("--docs-html") {
         let Some(out) = args.get(2) else {

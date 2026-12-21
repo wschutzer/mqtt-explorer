@@ -5,7 +5,7 @@ use crate::util::{fmt_time, preview};
 use std::collections::{HashMap, VecDeque};
 
 pub const HISTORY_PER_TOPIC: usize = 25;
-pub const TREE_PREVIEW: usize = 120;
+pub const TREE_PREVIEW: usize = 400;
 
 pub struct Msg {
     pub ts: f64,

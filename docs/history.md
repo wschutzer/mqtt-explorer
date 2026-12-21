@@ -5,8 +5,8 @@ use per day or month, and tables. The database is
 `~/.local/share/mqtt-explorer/history.db`, a standard SQLite file that other programs (`sqlite3`,
 Python, spreadsheets with an SQLite driver) can read too.
 
-Recording runs in the background, whatever tab is shown, while the program runs and is
-connected.
+Recording goes on whatever tab is shown, while the program runs and is connected. To keep
+recording with the window closed, turn on the [background recorder](#the-background-recorder).
 
 ## What to record
 
@@ -62,7 +62,9 @@ The view refreshes every 15 seconds while it shows "now".
 
 Under the chart, the newest values (up to 200) with their times.
 
-* **Drag the line between the column headings** to make a column wider or narrower.
+* **Drag the line between the column headings** to make a column wider or narrower. The value
+  column starts as wide as the longest value; when that is wider than the window, a scroll bar
+  at the bottom moves the table sideways.
 * **Click a row** to see that value whole in the record viewer below the table: a JSON message
   as a tree of its fields, with copying of the whole record, a value or a field's path (see
   [The JSON viewer](explorer.md#the-json-viewer)). Drag the viewer's top edge to make it taller;
@@ -88,6 +90,35 @@ Under **Database**: its size on disk and where it is.
 * **Refresh** reads the list and the shown series again.
 
 The [alert log](rules.md#the-alert-log) lives in the same database.
+
+## The background recorder
+
+While the window is closed, nothing is recorded by it. The **background recorder** records
+anyway: a small part of the program without a window (`mqtt-explorer --recorder`) that runs as a
+systemd user service, starts at every login and starts again by itself if it fails.
+
+* **Turn on** (under **Background recorder**, at the bottom of the left panel) writes the service
+  file `~/.config/systemd/user/mqtt-explorer-recorder.service` and starts it. **Turn off** stops
+  it and keeps it from starting at login.
+* While it runs, the panel says so, with its connection state and how many values it has saved,
+  and the window stops recording by itself: each value is saved once.
+* It uses the settings of the Connection tab and records the same lines, including the
+  [energy meters](#energy-meters). Changes in the window (a new line, a field, a different
+  broker) reach it within a few seconds.
+* For a broker that needs a password, tick **Remember password** in the Connection tab: the
+  recorder can only use a saved password.
+* **Log** shows its last messages; they are also in the journal:
+  `journalctl --user -u mqtt-explorer-recorder`.
+
+A user service runs while you are logged in. To have it run from boot, with nobody logged in
+(a Raspberry Pi in a cupboard), allow it once in a terminal:
+
+```
+loginctl enable-linger
+```
+
+Values that arrive while neither the window nor the recorder runs (the computer is off, the
+broker is down) are not recorded: MQTT doesn't keep them for later.
 
 ## Charts on dashboards
 

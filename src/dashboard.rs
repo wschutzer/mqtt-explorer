@@ -4602,13 +4602,14 @@ fn script_section(ui: &mut egui::Ui, c: &mut WidgetCfg, tab: &mut ScriptTab) {
                 ui.add(egui::DragValue::new(&mut c.timer_secs).range(0.2..=86_400.0).speed(0.5).suffix(" s"));
             });
         }
-        ui.add(
+        let r = ui.add(
             TextEdit::multiline(code)
                 .code_editor()
                 .desired_rows(7)
                 .desired_width(f32::INFINITY)
                 .hint_text(example),
         );
+        crate::util::fill_menu(&r, code, &[example.to_string()]);
         ui.horizontal(|ui| {
             if ui.small_button("Insert example").clicked() {
                 if !code.trim().is_empty() {
@@ -4641,7 +4642,9 @@ fn bindings_section(ui: &mut egui::Ui, c: &mut WidgetCfg) {
         egui::Grid::new("bindings-grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             let row = |ui: &mut egui::Ui, label: &str, v: &mut String, hint: &str| {
                 ui.label(label);
-                ui.add(TextEdit::singleline(v).code_editor().hint_text(hint).desired_width(320.0));
+                let r = ui.add(TextEdit::singleline(v).code_editor().hint_text(hint).desired_width(320.0));
+                let code = hint.split("  (").next().unwrap_or(hint).to_string();
+                crate::util::fill_menu(&r, v, &[code]);
                 ui.end_row();
             };
             row(ui, "Color", &mut c.bind_color, "value > 30 ? 'red' : 'green'");
@@ -4655,13 +4658,15 @@ fn bindings_section(ui: &mut egui::Ui, c: &mut WidgetCfg) {
 
 fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
     ui.label(label);
-    ui.add(TextEdit::singleline(value).hint_text(hint).desired_width(280.0));
+    let r = ui.add(TextEdit::singleline(value).hint_text(hint).desired_width(280.0));
+    crate::util::hint_menu(&r, value, hint);
     ui.end_row();
 }
 
 fn multi_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
     ui.label(label);
-    ui.add(TextEdit::multiline(value).hint_text(hint).desired_width(280.0).desired_rows(4).code_editor());
+    let r = ui.add(TextEdit::multiline(value).hint_text(hint).desired_width(280.0).desired_rows(4).code_editor());
+    crate::util::hint_menu(&r, value, hint);
     ui.end_row();
 }
 

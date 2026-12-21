@@ -748,8 +748,10 @@ pub(super) fn editor_rows(ui: &mut egui::Ui, c: &mut WidgetCfg) {
     ui.end_row();
     ui.label("Axis titles");
     ui.horizontal(|ui| {
-        ui.add(TextEdit::singleline(&mut c.x_title).hint_text("x, e.g. Time").desired_width(110.0));
-        ui.add(TextEdit::singleline(&mut c.y_title).hint_text("y, e.g. \u{b0}C").desired_width(110.0));
+        let r = ui.add(TextEdit::singleline(&mut c.x_title).hint_text("x, e.g. Time").desired_width(110.0));
+        crate::util::hint_menu(&r, &mut c.x_title, "x, e.g. Time");
+        let r = ui.add(TextEdit::singleline(&mut c.y_title).hint_text("y, e.g. \u{b0}C").desired_width(110.0));
+        crate::util::hint_menu(&r, &mut c.y_title, "y, e.g. \u{b0}C");
     });
     ui.end_row();
     ui.label("Points");

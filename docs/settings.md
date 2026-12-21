@@ -63,6 +63,8 @@ failed attempt.
 | The last settings that loaded correctly | `~/.config/mqtt-explorer/config.last-good.json` |
 | Dashboard snapshots | `~/.config/mqtt-explorer/snapshots/` |
 | History database and alert log | `~/.local/share/mqtt-explorer/history.db` |
+| The background recorder's status | `~/.local/share/mqtt-explorer/recorder.lock` |
+| The background recorder's service file | `~/.config/systemd/user/mqtt-explorer-recorder.service` |
 | Chart points kept across restarts | `~/.local/share/mqtt-explorer/history/<widget>.json` |
 | This manual | `~/.local/share/doc/mqtt-explorer/` |
 
@@ -99,6 +101,7 @@ first.
 | Command | Does |
 |---|---|
 | `mqtt-explorer` | starts the program |
+| `mqtt-explorer --recorder` | records the History tab's topics without a window (the [background recorder](history.md#the-background-recorder)) |
 | `mqtt-explorer --docs-html DIR` | writes this manual as web pages into `DIR` |
 | `mqtt-explorer --scan-cameras` | lists cameras and RTSP servers on the local network |
 | `CAMERA_PASSWORD=… mqtt-explorer --find-streams HOST[:PORT] USER` | lists a camera's streams |

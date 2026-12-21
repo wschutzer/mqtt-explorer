@@ -135,6 +135,58 @@ pub fn retention_for<'a>(list: &'a [RecordCfg], name: &str) -> Option<&'a Record
     list.iter().filter(|r| r.enabled).find(makes).or_else(|| list.iter().find(makes)).or_else(|| list.iter().find(|r| r.covers(topic)))
 }
 
+/// Energy meters' readings: kept this many days, at most one every so many seconds.
+pub const METER_DAYS: u32 = 400;
+pub const METER_INTERVAL: f64 = 300.0;
+
+/// The recording list the recorder works from: the user's lines, then one
+/// per energy meter (its readings feed the day and month totals).
+pub fn all_records(cfg: &crate::config::Config) -> Vec<RecordCfg> {
+    let mut v = cfg.records.clone();
+    for w in cfg.dashboards.iter().flat_map(|d| d.widgets.iter()) {
+        if let Some(name) = crate::dashboard::meter_series(w) {
+            let (topic, field) = split_series(&name);
+            v.push(RecordCfg {
+                filter: topic.to_string(),
+                fields: field.map(|f| vec![f.to_string()]).unwrap_or_default(),
+                keep_days: METER_DAYS,
+                min_interval: METER_INTERVAL,
+                meter: Some(if w.title.trim().is_empty() { "Energy meter".to_string() } else { w.title.trim().to_string() }),
+                ..Default::default()
+            });
+        }
+    }
+    v
+}
+
+/// Turns messages into samples, honouring each line's "save at most every".
+#[derive(Default)]
+pub struct Sampler {
+    last: HashMap<String, f64>,
+}
+
+impl Sampler {
+    pub fn take(&mut self, records: &[RecordCfg], topic: &str, payload: &[u8], retain: bool, ts: f64) -> Vec<Req> {
+        // Retained messages are old news, sent again on every connection.
+        if retain {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (name, field, rec) in recorders(records, topic) {
+            if rec.min_interval > 0.0 && self.last.get(&name).is_some_and(|last| ts - last < rec.min_interval) {
+                continue;
+            }
+            let Some((num, text)) = sample_value(field, payload) else { continue };
+            if self.last.len() > 50_000 {
+                self.last.clear();
+            }
+            self.last.insert(name.clone(), ts);
+            out.push(Req::Sample { topic: name, ts, num, text });
+        }
+        out
+    }
+}
+
 /// The value to store for a message: a number when it reads as one.
 pub fn sample_value(field: &str, payload: &[u8]) -> Option<(Option<f64>, Option<String>)> {
     let text = String::from_utf8_lossy(payload);
