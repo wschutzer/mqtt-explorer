@@ -38,6 +38,10 @@ pub struct Config {
     /// Sent after every (re)connection: `topic=payload` lines.
     pub on_connect: String,
     pub on_connect_retain: bool,
+    /// Alert rules (Rules tab).
+    pub rules: Vec<crate::rules::Rule>,
+    /// Topics recorded to the history database (History tab).
+    pub records: Vec<crate::history::RecordCfg>,
 }
 
 impl Default for Config {
@@ -65,6 +69,8 @@ impl Default for Config {
             separate_windows: true,
             on_connect: String::new(),
             on_connect_retain: false,
+            rules: Vec::new(),
+            records: Vec::new(),
         }
     }
 }

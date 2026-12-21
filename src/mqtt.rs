@@ -76,6 +76,25 @@ pub struct Link {
     desired: Arc<Mutex<BTreeMap<String, u8>>>,
     pub dropped: Arc<AtomicU64>,
     pub connected: bool,
+    /// The watcher (rules, recording): its copy of every message.
+    tap: Option<Tap>,
+}
+
+/// Where the network thread sends copies for the watcher.
+#[derive(Clone)]
+pub struct Tap {
+    pub tx: std::sync::mpsc::SyncSender<crate::watch::Tap>,
+    pub board: Arc<Mutex<crate::watch::Board>>,
+    /// Copies are only made while this is set.
+    pub wanted: Arc<AtomicBool>,
+    pub outbox: Arc<crate::watch::Outbox>,
+}
+
+impl Tap {
+    fn up(&self, up: bool) {
+        self.outbox.up.store(up, Ordering::Relaxed);
+        let _ = self.tx.send(crate::watch::Tap::Up(up));
+    }
 }
 
 impl Link {
@@ -90,8 +109,13 @@ impl Link {
             desired: Arc::default(),
             dropped: Arc::default(),
             connected: false,
+            tap: None,
         };
         (link, rx)
+    }
+
+    pub fn set_tap(&mut self, tap: Tap) {
+        self.tap = Some(tap);
     }
 
     /// Events from older connections carry an older generation number.
@@ -123,7 +147,11 @@ impl Link {
             desired: self.desired.clone(),
             dropped: self.dropped.clone(),
             client: client.clone(),
+            tap: self.tap.clone(),
         };
+        if let Some(t) = &self.tap {
+            *t.outbox.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
+        }
         std::thread::Builder::new()
             .name("mqtt-net".into())
             .spawn(move || ctx.run(&mut connection))
@@ -139,6 +167,10 @@ impl Link {
         }
         if let Some(c) = self.client.take() {
             let _ = c.try_disconnect();
+        }
+        if let Some(t) = &self.tap {
+            *t.outbox.client.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            t.up(false);
         }
         self.connected = false;
     }
@@ -330,6 +362,7 @@ struct NetCtx {
     desired: Arc<Mutex<BTreeMap<String, u8>>>,
     dropped: Arc<AtomicU64>,
     client: Client,
+    tap: Option<Tap>,
 }
 
 impl NetCtx {
@@ -372,17 +405,24 @@ impl NetCtx {
                         let _ = self.client.try_subscribe(f, qos_of(q));
                     }
                     self.status(LinkState::Connected, "Connected".into());
+                    if let Some(t) = &self.tap {
+                        t.up(true);
+                    }
                 }
                 Ok(Event::Incoming(Packet::Publish(p))) => {
                     let size = p.payload.len();
                     let payload = p.payload[..size.min(MAX_STORED_PAYLOAD)].to_vec();
+                    let ts = crate::util::now();
+                    if let Some(t) = self.tap.as_ref().filter(|t| t.wanted.load(Ordering::Relaxed)) {
+                        crate::watch::Watch::offer(&t.tx, &t.board, crate::watch::Tap::Msg { topic: p.topic.clone(), payload: payload.clone(), retain: p.retain, ts });
+                    }
                     self.send(NetEvent::Msg {
                         gen: self.gen,
                         topic: p.topic,
                         payload,
                         qos: qos_num(p.qos),
                         retain: p.retain,
-                        ts: crate::util::now(),
+                        ts,
                         size,
                     });
                 }
@@ -405,6 +445,9 @@ impl NetCtx {
                         ),
                     };
                     was_connected = false;
+                    if let Some(t) = &self.tap {
+                        t.up(false);
+                    }
                     self.status(state, text);
                     for _ in 0..backoff * 10 {
                         if self.stopped() {

@@ -31,6 +31,11 @@ pub fn fmt_hms(ts: f64) -> String {
     local(ts).format("%H:%M:%S").to_string()
 }
 
+/// Local time in a chrono format (`%H:%M`, `%d %b`, …).
+pub fn fmt_local(ts: f64, fmt: &str) -> String {
+    local(ts).format(fmt).to_string()
+}
+
 /// `YYYY-MM-DD HH:MM:SS`
 pub fn fmt_datetime(ts: f64) -> String {
     local(ts).format("%Y-%m-%d %H:%M:%S").to_string()

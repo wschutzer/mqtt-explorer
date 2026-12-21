@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Main window: connection bar, Explorer tab and Dashboard tab.
 
+mod history_ui;
+mod rules_ui;
+
 use crate::config::{self, Config};
+use crate::history::{History, RecordCfg};
+use crate::rules::Rule;
+use crate::watch::Watch;
 use crate::dashboard::{self, named_color, DashAction, DashCtx, DashUi, Dashboard, Editor, Kind, WState, WidgetCfg};
 use crate::script::{Engine, Event, ScriptAction};
 use crate::mqtt::{ConnectParams, Link, LinkState, NetEvent};
@@ -24,6 +30,8 @@ const ROW_H: f32 = 20.0;
 enum Tab {
     Explorer,
     Dashboard,
+    Rules,
+    History,
     Connection,
 }
 
@@ -94,6 +102,17 @@ pub struct App {
     dirty: bool,
     last_save: f64,
     last_history_save: f64,
+
+    // Rules and history
+    history: History,
+    watch: Watch,
+    /// What the watcher was last given.
+    pushed: (Vec<Rule>, Vec<RecordCfg>),
+    /// Last change to the rules or recording list not given to the watcher
+    /// yet: when, and what they were then.
+    edited_since: Option<(f64, Vec<Rule>, Vec<RecordCfg>)>,
+    rules_ui: rules_ui::RulesUi,
+    hist_ui: history_ui::HistUi,
 }
 
 impl App {
@@ -106,7 +125,12 @@ impl App {
         if !cfg.separate_windows {
             cc.egui_ctx.set_embed_viewports(true);
         }
-        let (link, rx) = Link::new(cc.egui_ctx.clone());
+        let (mut link, rx) = Link::new(cc.egui_ctx.clone());
+        let history = History::start(cc.egui_ctx.clone(), crate::history::db_path());
+        let watch = Watch::start(cc.egui_ctx.clone(), history.sender());
+        link.set_tap(crate::mqtt::Tap { tx: watch.tx.clone(), board: watch.board.clone(), wanted: watch.wanted.clone(), outbox: watch.outbox.clone() });
+        watch.configure(&cfg.rules, &cfg.records);
+        let pushed = (cfg.rules.clone(), cfg.records.clone());
         if cfg.zoom > 0.3 && cfg.zoom < 4.0 {
             cc.egui_ctx.set_zoom_factor(cfg.zoom);
         }
@@ -119,6 +143,8 @@ impl App {
             + 1;
         let start_tab = match cfg.last_tab.as_str() {
             "dashboard" => Tab::Dashboard,
+            "rules" => Tab::Rules,
+            "history" => Tab::History,
             "connection" => Tab::Connection,
             _ => Tab::Explorer,
         };
@@ -174,6 +200,12 @@ impl App {
             dirty: false,
             last_save: now(),
             last_history_save: now(),
+            history,
+            watch,
+            pushed,
+            edited_since: None,
+            rules_ui: Default::default(),
+            hist_ui: Default::default(),
         };
         // Make sure widget ids are unique (hand-edited files, imports).
         let mut seen = std::collections::HashSet::new();
@@ -266,6 +298,12 @@ impl App {
         }
         if self.load_open && valid_filter(self.load_filter.trim()) {
             want.entry(self.load_filter.trim().to_string()).or_insert(1);
+        }
+        for r in self.cfg.rules.iter().filter(|r| r.enabled && r.problem().is_none()) {
+            want.entry(r.topic.trim().to_string()).or_insert(0);
+        }
+        for r in self.cfg.records.iter().filter(|r| r.enabled && valid_filter(r.filter.trim())) {
+            want.entry(r.filter.trim().to_string()).or_insert(0);
         }
         self.link.set_subscriptions(want);
     }
@@ -889,7 +927,7 @@ impl App {
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            for (tab, name) in [(Tab::Explorer, "Explorer"), (Tab::Dashboard, "Dashboard"), (Tab::Connection, "Connection")] {
+            for (tab, name) in [(Tab::Explorer, "Explorer"), (Tab::Dashboard, "Dashboard"), (Tab::Rules, "Rules"), (Tab::History, "History"), (Tab::Connection, "Connection")] {
                 ui.selectable_value(&mut self.tab, tab, RichText::new(format!("  {name}  ")).size(15.0));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -909,6 +947,7 @@ impl App {
                 if resp.on_hover_text(&tip).clicked() || dot.on_hover_text(&tip).clicked() {
                     self.tab = Tab::Connection;
                 }
+                self.alert_badge(ui);
             });
         });
         ui.add_space(2.0);
@@ -1097,6 +1136,10 @@ impl App {
                 let dropped = self.link.dropped.load(Ordering::Relaxed);
                 if dropped > 0 {
                     s.push_str(&format!("   Dropped: {dropped}"));
+                }
+                let skipped = self.watch.board.lock().unwrap_or_else(|e| e.into_inner()).dropped;
+                if skipped > 0 {
+                    s.push_str(&format!("   Not checked by rules: {skipped}"));
                 }
                 ui.label(s);
             });
@@ -1408,6 +1451,27 @@ impl App {
                     }
                 }
             });
+            let exact = self.cfg.records.iter().any(|r| r.filter.trim() == path);
+            let by_filter = crate::history::recorder_for(&self.cfg.records, &path).filter(|r| r.filter.trim() != path).map(|r| r.filter.clone());
+            match by_filter {
+                Some(f) if !exact => {
+                    ui.add_enabled(false, egui::Button::new("\u{25cf} Recorded")).on_disabled_hover_text(format!("Recorded through {f} (History tab)"));
+                }
+                _ => {
+                    let label = if exact { "\u{25cf} Stop recording" } else { "Record history" };
+                    let tip = if exact { "Stop saving this topic's values (what was saved stays)" } else { "Save this topic's values to the history database (History tab)" };
+                    if ui.button(label).on_hover_text(tip).clicked() {
+                        self.toggle_recording(&path);
+                    }
+                }
+            }
+            if ui.button("Show history").clicked() {
+                self.show_history_of(&path);
+            }
+            if ui.button("New alert rule\u{2026}").on_hover_text("Watch this topic and raise an alert (Rules tab)").clicked() {
+                let last = self.tree.nodes[idx].history.back().map(|m| decode_payload(&m.payload));
+                self.new_rule_for(&path, last.as_deref());
+            }
             if ui
                 .add_enabled(has_msg && self.link.connected, egui::Button::new("Clear retained\u{2026}"))
                 .on_hover_text("Publish an empty retained message to delete the broker's retained value")
@@ -1657,13 +1721,17 @@ impl eframe::App for App {
         }
         self.frames += 1;
         self.poll_network(ctx);
+        self.sync_watch(ctx);
 
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| self.tab_bar(ui));
+        self.alert_banner(ctx);
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
         self.show_popups(ctx, true);
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Explorer => self.explorer(ui),
             Tab::Dashboard => self.dashboard(ui),
+            Tab::Rules => self.rules_tab(ui),
+            Tab::History => self.history_tab(ui),
             Tab::Connection => self.connection_tab(ui),
         });
 
@@ -1673,6 +1741,7 @@ impl eframe::App for App {
         self.show_popups(ctx, false);
         dashboard::video_sweep(&mut self.states, now());
         self.flush_pending(ctx);
+        self.chart_prefill();
         self.script_effects(ctx);
         self.flush_script_actions();
         self.confirm_clear_dialog(ctx);
@@ -1683,6 +1752,8 @@ impl eframe::App for App {
         let tab_name = match self.tab {
             Tab::Explorer => "explorer",
             Tab::Dashboard => "dashboard",
+            Tab::Rules => "rules",
+            Tab::History => "history",
             Tab::Connection => "connection",
         };
         if self.cfg.last_tab != tab_name {
@@ -1695,6 +1766,10 @@ impl eframe::App for App {
         let closing = ctx.input(|i| i.viewport().close_requested());
         if closing || (self.dirty && now() - self.last_save > 2.0) {
             self.save(ctx);
+        }
+        if closing {
+            // Write the recorded samples still waiting.
+            self.history.close();
         }
         // Chart and energy history: every two minutes, and on the way out.
         if closing || now() - self.last_history_save > 120.0 {

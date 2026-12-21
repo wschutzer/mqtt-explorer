@@ -78,7 +78,7 @@ impl WState {
 
     /// A message for a chart: one or several numbers.
     pub(super) fn chart_message(&mut self, cfg: &WidgetCfg, topic: &str, raw: &str, val: &str, ts: f64) {
-        let keep = cfg.history.clamp(2, 100_000) as usize;
+        let keep = keep_of(cfg);
         let configured = series_cfg(&cfg.series);
         if !configured.is_empty() {
             for (label, path, _) in configured {
@@ -107,6 +107,56 @@ impl WState {
                     self.push_point(&k, ts, n, keep);
                 }
             }
+        }
+    }
+}
+
+/// Points kept per series. Charts filled from the database keep at least
+/// enough for what it returns.
+fn keep_of(cfg: &WidgetCfg) -> usize {
+    let k = cfg.history.clamp(2, 100_000) as usize;
+    if cfg.from_db && cfg.series.trim().is_empty() { k.max(DB_POINTS * 2) } else { k }
+}
+
+/// Points asked from the database per series.
+pub const DB_POINTS: usize = 400;
+
+/// A chart that starts with recorded values: what to ask the history
+/// database for (topic filter, from when), once.
+pub fn db_request(cfg: &WidgetCfg, st: &mut WState, now: f64) -> Option<(String, f64)> {
+    if cfg.kind != Kind::Chart || !cfg.from_db || !cfg.series.trim().is_empty() || st.db_asked {
+        return None;
+    }
+    let t = cfg.sub_topic.trim();
+    if !valid_filter(t) {
+        return None;
+    }
+    st.db_asked = true;
+    let span = if cfg.span_min > 0 { cfg.span_min as f64 * 60.0 } else { 86400.0 };
+    Some((t.to_string(), now - span))
+}
+
+/// Recorded values (per topic) in front of the live ones.
+pub fn db_fill(cfg: &WidgetCfg, st: &mut WState, data: Vec<(String, Vec<(f64, f64)>)>) {
+    // The chart's own history file first, or it would replace these later.
+    ensure_loaded(cfg, st);
+    let keep = keep_of(cfg);
+    let wild = cfg.sub_topic.contains(['#', '+']);
+    for (topic, pts) in data {
+        let name = if wild {
+            series_name_for_topic(&cfg.sub_topic, &topic)
+        } else if cfg.title.is_empty() {
+            "value".to_string()
+        } else {
+            cfg.title.clone()
+        };
+        let s = st.series_mut(&name);
+        let first = s.pts.front().map_or(f64::INFINITY, |p| p.0);
+        for p in pts.into_iter().rev().filter(|p| p.0 < first) {
+            s.pts.push_front(p);
+        }
+        while s.pts.len() > keep {
+            s.pts.pop_front();
         }
     }
 }
@@ -660,6 +710,14 @@ pub(super) fn editor_rows(ui: &mut egui::Ui, c: &mut WidgetCfg) {
     ui.horizontal(|ui| {
         ui.checkbox(&mut c.legend, "Legend");
         ui.checkbox(&mut c.persist, "Keep history across restarts");
+    });
+    ui.end_row();
+    ui.label("");
+    ui.horizontal(|ui| {
+        let ok = c.series.trim().is_empty();
+        ui.add_enabled(ok, egui::Checkbox::new(&mut c.from_db, "Start with the recorded values"))
+            .on_hover_text("Fill the chart from the history database (the topic must be recorded: History tab), over the time shown (\u{201c}show last\u{201d}, or 24 hours)")
+            .on_disabled_hover_text("Only for charts without a Series list: the database records one value per topic");
     });
     ui.end_row();
     display_rows(ui, c);

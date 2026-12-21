@@ -13,6 +13,8 @@ It is a single binary with no Python, no GTK, and no web runtime.
 * **Dashboard tab:** panels of widgets bound to MQTT topics, laid out on a configurable grid.
   It works like *IoT MQTT Panel* or *MQTT Dash* on Android. You can have several dashboards.
   They can be exported and imported as JSON.
+* **Rules tab:** alert rules. A rule watches a topic and raises an alert when a value goes out of range, changes, stops arriving, or a script says so; alerts can show a desktop notification, publish a message or run a command. See [Alerts and rules](#alerts-and-rules).
+* **History tab:** chosen topics recorded to a database, with charts over hours to a year and CSV export. See [History](#history).
 
 ## Widgets
 
@@ -226,6 +228,36 @@ A widget whose script or binding fails shows "⚠ script error"; hover over it f
 Timers run while the program is open.
 Some desktops pause programs whose window is minimized, which also pauses their timers.
 
+## Alerts and rules
+
+The **Rules** tab holds alert rules. In the Explorer, **New alert rule…** starts one for the selected topic.
+
+* **When:** a topic, or a filter with `+` and `#` (each matching topic is then watched on its own: `sensors/+/battery` below 20 raises one alert per sensor). For JSON payloads, a **JSON field** picks the value (`temp`, `sensor.value`, `list[0]`).
+* **Conditions:**
+  * above, below, between or outside numbers; is, is not, or contains a text;
+  * **the value changes**, or **any message arrives** (a doorbell, a motion sensor);
+  * **no message arrives for** a while: a sensor whose battery died, a device that crashed. Silence is only counted while connected, and starts again after a reconnection;
+  * **a script says so**: a JavaScript expression such as `value.temp > 30 && value.hum > 80` (`value`, `msg`, `topic` and `vars`, as in [bindings](#bindings)).
+* A condition alerts once when it becomes true and is **back to normal** when it becomes false; it does not repeat on every message while it holds. **Only after it has held** waits before alerting, so short spikes are ignored. **At most once every** sets a quiet time after each alert. Rules on "any message" and "changes" alert on every matching message, within that quiet time.
+* **Alerts** appear in a banner under the tabs, as a red counter next to the connection status, in the Rules tab, and in the **alert log** (kept 180 days in the history database). **Acknowledge** dismisses an alert; one whose condition still holds stays listed, greyed.
+* **Actions**, each optional:
+  * a **desktop notification**, also when the alert clears if you like (sent through the desktop's notification service with `busctl`);
+  * **publish** a message, and another when it clears, e.g. switch a fan on and off. `{rule}`, `{topic}`, `{value}` and `{time}` are filled in, in the topic and the message;
+  * **run a command** with `sh`. The alert comes in environment variables: `MQTT_RULE`, `MQTT_TOPIC`, `MQTT_VALUE`, `MQTT_MESSAGE` and `MQTT_EVENT` (`fired`, `cleared` or `test`), for example `espeak "$MQTT_MESSAGE"` or `curl -d "$MQTT_MESSAGE" ntfy.sh/my-topic`. Values are never pasted into the command line, so a payload can't inject commands; quote the variables. A command still running after 60 s is stopped; failures are written to the alert log.
+* **Test the actions** carries out a rule's actions once, as if it had fired.
+* Rules run in the background, whatever tab is shown and while the window is minimised, as long as the program runs and is connected. A rule that fires more than 20 times a minute pauses its actions for a minute (for instance a rule that publishes to the topic it watches).
+* Rules live in the settings file, not in dashboards, so sharing or importing a dashboard never brings commands with it.
+
+## History
+
+The **History** tab records chosen topics to a database, `~/.local/share/mqtt-explorer/history.db` (SQLite; other programs can read it too).
+
+* Add topics or filters to the **Recording** list, or press **Record history** in the Explorer's details. For each line you can set a **JSON field** to record, how many days to **keep** (30 by default; 0 keeps everything) and **at most one value every** N seconds, for chatty sensors.
+* Numbers are stored as numbers, anything else as text. Retained messages are not recorded: the broker sends them again on every connection.
+* Select a recorded topic to see it over the last hour, 6 or 24 hours, 7 or 30 days, or a year: a chart (over long spans, the mean with a band from minimum to maximum), the minimum, mean and maximum, and the newest values. Hover over the chart to read a point. **Export CSV** saves the shown span to your Downloads folder.
+* To spare the SD card, values are written in batches every 5 seconds, and once more when the program closes. Old values are deleted once an hour; **Compact** gives their space back to the disk.
+* Recording runs in the background like the rules, whatever tab is shown.
+
 ## Sharing dashboards over MQTT
 
 **Share via MQTT…** publishes the current dashboard to a topic as JSON: layout, widgets and their scripts.
@@ -281,7 +313,7 @@ To build for x86-64, run the same commands on an x86-64 machine.
 
 ## Settings
 
-The settings file is `~/.config/mqtt-explorer/config.json`. It holds connection, subscriptions and dashboards.
+The settings file is `~/.config/mqtt-explorer/config.json`. It holds connection, subscriptions, dashboards, alert rules and the recording list.
 On first start, the settings of the Python version (`~/.config/mqtt_explorer.json`) are imported.
 
 * Broker settings are on the **Connection** tab; the dot at the right of the tab row shows the connection state, and clicking it opens that tab.

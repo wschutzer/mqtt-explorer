@@ -19,7 +19,7 @@ mod native;
 mod video;
 pub use video::{sweep as video_sweep, without_secrets};
 pub use manage::save_snapshot;
-pub use chart::{clear as clear_history, ensure_loaded as ensure_history, save_dirty as save_history};
+pub use chart::{clear as clear_history, db_fill, db_request, DB_POINTS, ensure_loaded as ensure_history, save_dirty as save_history};
 mod inputs;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
@@ -440,6 +440,8 @@ pub struct WidgetCfg {
     /// Chart: keep the points on disk; show only the last minutes (0 = all).
     pub persist: bool,
     pub span_min: u32,
+    /// Chart: start with the values recorded in the history database.
+    pub from_db: bool,
     /// Energy meter: "", "days" or "months" bars below the counter.
     pub energy_bars: String,
     /// Thermometer (and future widgets): vintage look instead of the flat one.
@@ -597,6 +599,7 @@ impl Default for WidgetCfg {
             x_title: String::new(),
             y_title: String::new(),
             persist: true,
+            from_db: false,
             span_min: 0,
             energy_bars: String::new(),
             classic: false,
@@ -1036,6 +1039,8 @@ pub struct WState {
     /// History file read; something new to write.
     hist_loaded: bool,
     hist_dirty: bool,
+    /// The history database was asked for this chart's past values.
+    db_asked: bool,
     /// Energy: first and last reading of each day; bars showing months.
     energy_days: std::collections::BTreeMap<String, (f64, f64)>,
     energy_months: Option<bool>,
