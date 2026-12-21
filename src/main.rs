@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! MQTT Explorer - native Linux GUI.
 //!
-//! Two tabs:
-//!   * Explorer  - browse topics as a tree, inspect payloads, publish.
-//!   * Dashboard - build panels of widgets (buttons, switches, sliders,
-//!                 gauges, charts, ...) bound to MQTT topics.
+//! Tabs:
+//!   * Explorer   - browse topics as a tree, inspect payloads, publish.
+//!   * Dashboard  - build panels of widgets (buttons, switches, sliders,
+//!                  gauges, charts, ...) bound to MQTT topics.
+//!   * Rules      - alert rules and their alerts (rules.rs, watch.rs).
+//!   * History    - topics recorded to SQLite (history.rs).
+//!   * Connection - broker settings and appearance.
 
 mod app;
 mod camera;
