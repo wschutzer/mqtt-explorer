@@ -94,20 +94,6 @@ pub fn preview(data: &[u8], limit: usize) -> String {
     }
 }
 
-/// Full payload text; JSON is indented for readability.
-pub fn pretty(data: &[u8]) -> String {
-    let text = decode_payload(data);
-    let t = text.trim();
-    if t.starts_with('{') || t.starts_with('[') {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
-            if let Ok(p) = serde_json::to_string_pretty(&v) {
-                return p;
-            }
-        }
-    }
-    text
-}
-
 /// Basic check of an MQTT subscription filter.
 pub fn valid_filter(f: &str) -> bool {
     if f.is_empty() {

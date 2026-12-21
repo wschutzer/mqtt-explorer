@@ -27,6 +27,7 @@ openh264 = "0.9"
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
 futures-util = { version = "0.3", default-features = false }
 url = "2"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [profile.release]

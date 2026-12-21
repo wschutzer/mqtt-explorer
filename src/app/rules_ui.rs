@@ -25,14 +25,15 @@ impl App {
     /// Give the watcher the rules and recording list when they change, once
     /// typing pauses (so "#" typed on the way to "#/x" is not subscribed).
     pub(super) fn sync_watch(&mut self, ctx: &egui::Context) {
-        if self.pushed.0 == self.cfg.rules && self.pushed.1 == self.cfg.records {
+        let records = history_ui::all_records(&self.cfg);
+        if self.pushed.0 == self.cfg.rules && self.pushed.1 == records {
             self.edited_since = None;
             return;
         }
         let t = now();
-        let changed = self.edited_since.as_ref().is_none_or(|(_, r, c)| *r != self.cfg.rules || *c != self.cfg.records);
+        let changed = self.edited_since.as_ref().is_none_or(|(_, r, c)| *r != self.cfg.rules || *c != records);
         if changed {
-            self.edited_since = Some((t, self.cfg.rules.clone(), self.cfg.records.clone()));
+            self.edited_since = Some((t, self.cfg.rules.clone(), records.clone()));
         }
         let since = self.edited_since.as_ref().map_or(t, |e| e.0);
         if t - since < 0.8 {
@@ -40,8 +41,8 @@ impl App {
             return;
         }
         self.edited_since = None;
-        self.watch.configure(&self.cfg.rules, &self.cfg.records);
-        self.pushed = (self.cfg.rules.clone(), self.cfg.records.clone());
+        self.watch.configure(&self.cfg.rules, &records);
+        self.pushed = (self.cfg.rules.clone(), records);
         self.sync_subscriptions();
         self.dirty = true;
     }
@@ -51,9 +52,11 @@ impl App {
     }
 
     /// A new rule for `topic`, opened in the Rules tab.
-    pub(super) fn new_rule_for(&mut self, topic: &str, last: Option<&str>) {
-        let mut r = Rule { id: self.next_rule_id(), topic: topic.to_string(), ..Default::default() };
-        r.name = topic.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("New rule").to_string();
+    /// `field`: a JSON field of the message to watch ("" = the whole message).
+    pub(super) fn new_rule_for(&mut self, topic: &str, field: &str, last: Option<&str>) {
+        let mut r = Rule { id: self.next_rule_id(), topic: topic.to_string(), json_path: field.to_string(), ..Default::default() };
+        let base = topic.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("New rule");
+        r.name = if field.is_empty() { base.to_string() } else { format!("{base} {field}") };
         match last.map(str::trim).and_then(parse_number) {
             Some(v) => {
                 r.cond = Cond::Above;
@@ -152,6 +155,9 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading("Rules");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("?").on_hover_text("Help on alerts and rules").clicked() {
+                    crate::help::request(ui.ctx(), "rules.md");
+                }
                 if ui.button("New rule").clicked() {
                     let r = Rule { id: self.next_rule_id(), ..Default::default() };
                     self.rules_ui.selected = Some(r.id);

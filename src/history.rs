@@ -33,33 +33,115 @@ const ALERT_DAYS: f64 = 180.0;
 pub struct RecordCfg {
     /// Topic or filter with + and # wildcards.
     pub filter: String,
-    /// Record only this field of JSON payloads ("" = the whole payload).
+    /// JSON fields to record, each as a series of its own ("topic#field").
+    /// None = the whole payload.
+    pub fields: Vec<String>,
+    /// Older settings: a single field (moved to `fields` on loading).
+    #[serde(skip_serializing)]
     pub json_path: String,
     /// Delete samples older than this (0 = keep forever).
     pub keep_days: u32,
-    /// Save at most one sample per topic this often (seconds; 0 = all).
+    /// Save at most one sample per series this often (seconds; 0 = all).
     pub min_interval: f64,
     pub enabled: bool,
+    /// Made by the program for an energy meter (its title); not saved.
+    #[serde(skip)]
+    pub meter: Option<String>,
 }
 
 impl Default for RecordCfg {
     fn default() -> Self {
-        RecordCfg { filter: String::new(), json_path: String::new(), keep_days: 30, min_interval: 0.0, enabled: true }
+        RecordCfg { filter: String::new(), fields: Vec::new(), json_path: String::new(), keep_days: 30, min_interval: 0.0, enabled: true, meter: None }
     }
 }
 
-/// The first enabled entry that records `topic`.
+impl RecordCfg {
+    /// Move an older single `json_path` into `fields`.
+    pub fn upgrade(&mut self) {
+        let p = std::mem::take(&mut self.json_path);
+        if !p.trim().is_empty() && self.fields.is_empty() {
+            self.fields.push(p.trim().to_string());
+        }
+    }
+
+    /// The fields recorded; "" stands for the whole payload.
+    pub fn field_list(&self) -> Vec<&str> {
+        let v: Vec<&str> = self.fields.iter().map(|f| f.trim()).filter(|f| !f.is_empty()).collect();
+        if v.is_empty() {
+            vec![""]
+        } else {
+            v
+        }
+    }
+
+    fn covers(&self, topic: &str) -> bool {
+        !self.filter.trim().is_empty() && topic_matches(self.filter.trim(), topic)
+    }
+}
+
+/// Name of a recorded series: the topic, plus "#field" for a JSON field.
+/// ('#' can't be part of a topic name, so the two can be told apart.)
+pub fn series_name(topic: &str, field: &str) -> String {
+    if field.is_empty() {
+        topic.to_string()
+    } else {
+        format!("{topic}#{field}")
+    }
+}
+
+/// A series name split into its topic and JSON field.
+pub fn split_series(name: &str) -> (&str, Option<&str>) {
+    match name.split_once('#') {
+        Some((t, f)) => (t, Some(f)),
+        None => (name, None),
+    }
+}
+
+/// A series name as shown: "topic › field".
+pub fn series_label(name: &str) -> String {
+    match split_series(name) {
+        (t, Some(f)) => format!("{t} \u{203a} {f}"),
+        (t, None) => t.to_string(),
+    }
+}
+
+/// The first enabled entry that records `topic` (any of its fields).
 pub fn recorder_for<'a>(list: &'a [RecordCfg], topic: &str) -> Option<&'a RecordCfg> {
-    list.iter().find(|r| r.enabled && !r.filter.trim().is_empty() && topic_matches(r.filter.trim(), topic))
+    list.iter().find(|r| r.enabled && r.covers(topic))
+}
+
+/// What a message on `topic` is saved as: (series name, JSON field, line).
+/// A series two lines would both record is saved once, by the first.
+pub fn recorders<'a>(list: &'a [RecordCfg], topic: &str) -> Vec<(String, &'a str, &'a RecordCfg)> {
+    let mut out: Vec<(String, &str, &RecordCfg)> = Vec::new();
+    for r in list.iter().filter(|r| r.enabled && r.covers(topic)) {
+        for f in r.field_list() {
+            let name = series_name(topic, f);
+            if !out.iter().any(|o| o.0 == name) {
+                out.push((name, f, r));
+            }
+        }
+    }
+    out
+}
+
+/// The line whose retention applies to a recorded series: the enabled line
+/// that records it, else a paused one that would, else the first line that
+/// covers its topic. None: no line covers it, and it is kept.
+pub fn retention_for<'a>(list: &'a [RecordCfg], name: &str) -> Option<&'a RecordCfg> {
+    let (topic, field) = split_series(name);
+    let field = field.unwrap_or("");
+    let makes = |r: &&RecordCfg| r.covers(topic) && r.field_list().contains(&field);
+    list.iter().filter(|r| r.enabled).find(makes).or_else(|| list.iter().find(makes)).or_else(|| list.iter().find(|r| r.covers(topic)))
 }
 
 /// The value to store for a message: a number when it reads as one.
-pub fn sample_value(rec: &RecordCfg, payload: &[u8]) -> Option<(Option<f64>, Option<String>)> {
+pub fn sample_value(field: &str, payload: &[u8]) -> Option<(Option<f64>, Option<String>)> {
     let text = String::from_utf8_lossy(payload);
-    let text = if rec.json_path.trim().is_empty() {
+    let text = if field.trim().is_empty() {
         text.trim().to_string()
     } else {
-        json_extract(&text, rec.json_path.trim())?
+        json_extract(&text, field.trim())?
     };
     Some(match parse_number(&text) {
         Some(v) if v.is_finite() => (Some(v), None),
@@ -332,10 +414,7 @@ pub fn purge(c: &Connection, retention: &[RecordCfg], now: f64) -> rusqlite::Res
     let mut deleted = 0;
     let topics: Vec<(i64, String)> = c.prepare("SELECT id, name FROM topics")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
     for (id, name) in topics {
-        // The line that records the topic decides; for topics no enabled line
-        // records, the first matching line (a paused recording keeps its
-        // retention). Topics no line matches stay.
-        let Some(rec) = recorder_for(retention, &name).or_else(|| retention.iter().find(|r| !r.filter.trim().is_empty() && topic_matches(r.filter.trim(), &name))) else { continue };
+        let Some(rec) = retention_for(retention, &name) else { continue };
         if rec.keep_days > 0 {
             let cut = now - rec.keep_days as f64 * 86400.0;
             deleted += c.execute("DELETE FROM samples WHERE topic = ?1 AND ts < ?2", params![id, cut])?;
@@ -475,6 +554,61 @@ pub fn delete_topic(c: &Connection, topic: &str) -> rusqlite::Result<usize> {
     Ok(n)
 }
 
+/// First and last reading of each local day, from `from` on: what an
+/// energy meter's day and month totals are worked out from.
+pub fn day_ends(c: &Connection, name: &str, from: f64) -> rusqlite::Result<std::collections::BTreeMap<String, (f64, f64)>> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(id) = c.query_row("SELECT id FROM topics WHERE name = ?1", [name], |r| r.get::<_, i64>(0)).optional()? else {
+        return Ok(out);
+    };
+    // SQLite gives the other columns of the row holding the MIN()/MAX().
+    for (agg, first) in [("MIN", true), ("MAX", false)] {
+        let sql = format!(
+            "SELECT date(ts, 'unixepoch', 'localtime') AS d, num, {agg}(ts) FROM samples
+             WHERE topic = ?1 AND ts >= ?2 AND num IS NOT NULL GROUP BY d"
+        );
+        let mut st = c.prepare(&sql)?;
+        let rows = st.query_map(params![id, from], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
+        for row in rows {
+            let (d, v) = row?;
+            let e = out.entry(d).or_insert((v, v));
+            if first {
+                e.0 = v;
+            } else {
+                e.1 = v;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Bring in day readings kept elsewhere (an energy meter's old file): two
+/// samples, near the start and end of each day the database lacks.
+pub fn import_days(c: &Connection, name: &str, days: &std::collections::BTreeMap<String, (f64, f64)>) -> rusqlite::Result<usize> {
+    use chrono::{Local, NaiveDate, TimeZone};
+    if days.is_empty() {
+        return Ok(0);
+    }
+    let have = day_ends(c, name, 0.0)?;
+    let id = topic_id(c, name)?;
+    let mut n = 0;
+    let tx = c.unchecked_transaction()?;
+    for (d, (first, last)) in days {
+        if have.contains_key(d) {
+            continue;
+        }
+        let Ok(date) = NaiveDate::parse_from_str(d, "%Y-%m-%d") else { continue };
+        let Some(start) = date.and_hms_opt(0, 1, 0).and_then(|t| Local.from_local_datetime(&t).earliest()) else { continue };
+        let Some(end) = date.and_hms_opt(23, 59, 0).and_then(|t| Local.from_local_datetime(&t).earliest()) else { continue };
+        for (ts, v) in [(start.timestamp(), first), (end.timestamp(), last)] {
+            tx.execute("INSERT INTO samples(topic, ts, num, text) VALUES (?1, ?2, ?3, NULL)", params![id, ts as f64, v])?;
+            n += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(n)
+}
+
 pub fn alert_log(c: &Connection, limit: usize) -> rusqlite::Result<Vec<AlertRow>> {
     let mut st = c.prepare_cached("SELECT ts, rule, topic, event, message FROM alerts ORDER BY ts DESC LIMIT ?1")?;
     let rows = st.query_map([limit as i64], |r| Ok(AlertRow { ts: r.get(0)?, rule: r.get(1)?, topic: r.get(2)?, event: r.get(3)?, message: r.get(4)? }))?;
@@ -507,18 +641,55 @@ mod tests {
 
     #[test]
     fn values() {
-        let rec = RecordCfg { filter: "a/#".into(), ..Default::default() };
-        assert_eq!(sample_value(&rec, b" 21.5 "), Some((Some(21.5), None)));
-        assert_eq!(sample_value(&rec, b"on"), Some((None, Some("on".into()))));
-        let rec = RecordCfg { json_path: "temp".into(), ..rec };
-        assert_eq!(sample_value(&rec, br#"{"temp": 19}"#), Some((Some(19.0), None)));
-        assert_eq!(sample_value(&rec, br#"{"hum": 50}"#), None);
+        assert_eq!(sample_value("", b" 21.5 "), Some((Some(21.5), None)));
+        assert_eq!(sample_value("", b"on"), Some((None, Some("on".into()))));
+        assert_eq!(sample_value("temp", br#"{"temp": 19}"#), Some((Some(19.0), None)));
+        assert_eq!(sample_value("temp", br#"{"hum": 50}"#), None);
         let list = vec![
             RecordCfg { filter: "a/b".into(), enabled: false, ..Default::default() },
             RecordCfg { filter: "a/+".into(), keep_days: 7, ..Default::default() },
         ];
         assert_eq!(recorder_for(&list, "a/b").unwrap().keep_days, 7);
         assert!(recorder_for(&list, "b/c").is_none());
+    }
+
+    #[test]
+    fn fields_and_series() {
+        let mut old: RecordCfg = serde_json::from_str(r#"{"filter":"p/+","json_path":"energy"}"#).unwrap();
+        old.upgrade();
+        assert_eq!(old.fields, ["energy"]);
+        assert!(!serde_json::to_string(&old).unwrap().contains("json_path"));
+        let list = vec![
+            RecordCfg { filter: "p/+".into(), fields: vec!["energy".into(), " power ".into()], keep_days: 7, ..Default::default() },
+            RecordCfg { filter: "p/1".into(), fields: vec![" ".into()], keep_days: 99, ..Default::default() },
+        ];
+        let names: Vec<String> = recorders(&list, "p/1").into_iter().map(|r| r.0).collect();
+        assert_eq!(names, ["p/1#energy", "p/1#power", "p/1"]);
+        assert_eq!(retention_for(&list, "p/1#energy").unwrap().keep_days, 7);
+        assert_eq!(retention_for(&list, "p/1").unwrap().keep_days, 99);
+        assert_eq!(split_series("p/1#a.b[0]"), ("p/1", Some("a.b[0]")));
+        assert_eq!(series_label("p/1"), "p/1");
+    }
+
+    #[test]
+    fn days_and_import() {
+        use chrono::{Local, TimeZone};
+        let c = mem();
+        let at = |d: u32, h: u32| Local.with_ymd_and_hms(2026, 11, d, h, 0, 0).unwrap().timestamp() as f64;
+        add(&c, "m#e", at(1, 6), Some(10.0), None);
+        add(&c, "m#e", at(1, 12), Some(11.0), None);
+        add(&c, "m#e", at(1, 20), Some(12.5), None);
+        add(&c, "m#e", at(2, 9), Some(13.0), None);
+        let d = day_ends(&c, "m#e", 0.0).unwrap();
+        assert_eq!(d.get("2026-11-01"), Some(&(10.0, 12.5)));
+        assert_eq!(d.get("2026-11-02"), Some(&(13.0, 13.0)));
+        let mut old = std::collections::BTreeMap::new();
+        old.insert("2026-10-31".to_string(), (8.0, 9.5));
+        old.insert("2026-11-01".to_string(), (0.0, 0.0)); // already there: left alone
+        assert_eq!(import_days(&c, "m#e", &old).unwrap(), 2);
+        let d = day_ends(&c, "m#e", 0.0).unwrap();
+        assert_eq!(d.get("2026-10-31"), Some(&(8.0, 9.5)));
+        assert_eq!(d.get("2026-11-01"), Some(&(10.0, 12.5)));
     }
 
     #[test]

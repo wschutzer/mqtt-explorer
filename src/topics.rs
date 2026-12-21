@@ -16,6 +16,13 @@ pub struct Msg {
     pub size: usize,
 }
 
+/// A topic with its messages, on its way from one tree to another.
+pub struct Moved {
+    pub path: String,
+    pub count: u64,
+    pub history: VecDeque<Msg>,
+}
+
 pub struct Node {
     pub name: String,
     pub path: String,
@@ -116,6 +123,58 @@ impl TopicTree {
         Some(idx)
     }
 
+    /// Take out every topic for which `pred` is true, with its messages.
+    /// The rest of the tree (and which branches are open) is kept.
+    pub fn split_off(&mut self, pred: impl Fn(&str) -> bool) -> Vec<Moved> {
+        if !self.nodes.iter().any(|n| n.count > 0 && pred(&n.path)) {
+            return Vec::new();
+        }
+        let old = std::mem::take(self);
+        self.filter = old.filter;
+        self.rows_dirty = true;
+        let mut out = Vec::new();
+        let mut open = HashMap::new();
+        for n in old.nodes {
+            open.insert(n.path.clone(), n.open);
+            if n.count == 0 {
+                continue;
+            }
+            let m = Moved { path: n.path, count: n.count, history: n.history };
+            if pred(&m.path) {
+                out.push(m);
+            } else {
+                self.put(m);
+            }
+        }
+        for n in &mut self.nodes {
+            if let Some(&o) = open.get(&n.path) {
+                n.open = o;
+            }
+        }
+        out
+    }
+
+    /// Put back topics taken out of a tree with `split_off`.
+    pub fn put(&mut self, m: Moved) {
+        let idx = self.ensure(&m.path);
+        let node = &mut self.nodes[idx];
+        if node.count == 0 && m.count > 0 {
+            self.topic_count += 1;
+        }
+        node.count += m.count;
+        let mut h = m.history;
+        h.extend(std::mem::take(&mut node.history));
+        h.make_contiguous().sort_by(|a, b| a.ts.total_cmp(&b.ts));
+        while h.len() > HISTORY_PER_TOPIC {
+            h.pop_front();
+        }
+        if let Some(last) = h.back() {
+            node.preview = preview(&last.payload, TREE_PREVIEW);
+            node.time = fmt_time(last.ts);
+        }
+        node.history = h;
+    }
+
     pub fn clear(&mut self) {
         *self = TopicTree {
             filter: std::mem::take(&mut self.filter),
@@ -209,6 +268,27 @@ mod tests {
         assert_eq!(names, ["a", "a/y"]);
         assert!(t.add("c", msg(), 3).is_none());
         assert!(t.add("a/y", msg(), 3).is_some());
+    }
+
+    #[test]
+    fn split_and_put() {
+        let mut t = TopicTree::default();
+        for topic in ["a/x", "a/y", "b/z"] {
+            t.add(topic, msg(), 10);
+        }
+        let i = t.find("a").unwrap();
+        t.toggle(i); // close "a"
+        let moved = t.split_off(|p| p.starts_with("a/x"));
+        assert_eq!(moved.len(), 1);
+        assert_eq!(t.topic_count, 2);
+        assert!(t.find("a/x").is_none());
+        assert!(!t.nodes[t.find("a").unwrap()].open, "open state kept");
+        let mut u = TopicTree::default();
+        for m in moved {
+            u.put(m);
+        }
+        assert_eq!(u.topic_count, 1);
+        assert_eq!(u.nodes[u.find("a/x").unwrap()].history.len(), 1);
     }
 
     #[test]

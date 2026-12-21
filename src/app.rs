@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Main window: connection bar, Explorer tab and Dashboard tab.
 
+mod help_ui;
 mod history_ui;
 mod rules_ui;
 
@@ -33,6 +34,7 @@ enum Tab {
     Rules,
     History,
     Connection,
+    Help,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -54,13 +56,19 @@ pub struct App {
 
     // Explorer
     tree: TopicTree,
+    /// Topics that only dashboards, rules or history asked for: kept out of
+    /// the Explorer, but remembered so new widgets get their last value.
+    others: TopicTree,
     selected: Option<usize>,
     tree_filter: String,
     sub_input: String,
     sub_qos: u8,
     pub_payload: String,
     side_tab: SideTab,
-    detail_cache: Option<(usize, u64, String)>,
+    detail_cache: Option<(usize, u64, crate::jsonview::JsonDoc)>,
+    /// Which message of the selected topic is shown: (topic, receive time);
+    /// None = the newest.
+    detail_pick: Option<(usize, f64)>,
     log: VecDeque<String>,
     log_pause: bool,
     log_scroll: bool,
@@ -113,11 +121,13 @@ pub struct App {
     edited_since: Option<(f64, Vec<Rule>, Vec<RecordCfg>)>,
     rules_ui: rules_ui::RulesUi,
     hist_ui: history_ui::HistUi,
+    help_ui: help_ui::HelpUi,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let (cfg, warning) = config::load();
+        let (mut cfg, warning) = config::load();
+        cfg.records.iter_mut().for_each(RecordCfg::upgrade);
         if warning.is_none() && cfg.dashboards.iter().any(|d| !d.widgets.is_empty()) {
             let _ = dashboard::save_snapshot(&cfg.dashboards, "Start of session", true);
         }
@@ -129,8 +139,9 @@ impl App {
         let history = History::start(cc.egui_ctx.clone(), crate::history::db_path());
         let watch = Watch::start(cc.egui_ctx.clone(), history.sender());
         link.set_tap(crate::mqtt::Tap { tx: watch.tx.clone(), board: watch.board.clone(), wanted: watch.wanted.clone(), outbox: watch.outbox.clone() });
-        watch.configure(&cfg.rules, &cfg.records);
-        let pushed = (cfg.rules.clone(), cfg.records.clone());
+        let records = history_ui::all_records(&cfg);
+        watch.configure(&cfg.rules, &records);
+        let pushed = (cfg.rules.clone(), records);
         if cfg.zoom > 0.3 && cfg.zoom < 4.0 {
             cc.egui_ctx.set_zoom_factor(cfg.zoom);
         }
@@ -145,6 +156,7 @@ impl App {
             "dashboard" => Tab::Dashboard,
             "rules" => Tab::Rules,
             "history" => Tab::History,
+            "help" => Tab::Help,
             "connection" => Tab::Connection,
             _ => Tab::Explorer,
         };
@@ -162,6 +174,7 @@ impl App {
             status: "Disconnected".into(),
             tab: start_tab,
             tree: TopicTree::default(),
+            others: TopicTree::default(),
             selected: None,
             tree_filter: String::new(),
             sub_input: "#".into(),
@@ -169,6 +182,7 @@ impl App {
             pub_payload: String::new(),
             side_tab: SideTab::Details,
             detail_cache: None,
+            detail_pick: None,
             log: VecDeque::new(),
             log_pause: false,
             log_scroll: true,
@@ -206,6 +220,7 @@ impl App {
             edited_since: None,
             rules_ui: Default::default(),
             hist_ui: Default::default(),
+            help_ui: Default::default(),
         };
         // Make sure widget ids are unique (hand-edited files, imports).
         let mut seen = std::collections::HashSet::new();
@@ -306,6 +321,33 @@ impl App {
             want.entry(r.filter.trim().to_string()).or_insert(0);
         }
         self.link.set_subscriptions(want);
+        self.sort_topics();
+    }
+
+    /// Does one of the Explorer's own subscriptions cover this topic?
+    fn explorer_wants(&self, topic: &str) -> bool {
+        self.cfg.subscriptions.keys().any(|f| topic_matches(f, topic))
+    }
+
+    /// After the Explorer's subscriptions change, move topics between the
+    /// Explorer tree and the hidden one so each shows only what it should.
+    fn sort_topics(&mut self) {
+        let subs: Vec<String> = self.cfg.subscriptions.keys().cloned().collect();
+        let wanted = |t: &str| subs.iter().any(|f| topic_matches(f, t));
+        let sel = self.selected.and_then(|i| self.tree.nodes.get(i)).map(|n| n.path.clone());
+        let out = self.tree.split_off(|t| !wanted(t));
+        let back = self.others.split_off(|t| wanted(t));
+        if out.is_empty() && back.is_empty() {
+            return;
+        }
+        for m in out {
+            self.others.put(m);
+        }
+        for m in back {
+            self.tree.put(m);
+        }
+        self.selected = sel.and_then(|p| self.tree.find(&p));
+        self.detail_cache = None;
     }
 
     // ------------------------------------------------------------ messages --
@@ -535,31 +577,25 @@ impl App {
         if let Some(e) = &self.engine {
             e.note_message(&topic, &payload);
         }
-        let mut month_updates = Vec::new();
         for d in self.cfg.dashboards.iter().chain(self.popups.iter().map(|p| &p.dash)) {
             for w in &d.widgets {
                 let f = w.sub_topic.trim();
                 if !f.is_empty() && w.kind.subscribes() && topic_matches(f, &topic) {
                     let st = self.states.entry(w.id).or_default();
                     deliver(self.engine.as_ref(), w, st, &topic, &payload, ts);
-                    if w.kind == Kind::Energy && st.month_base.is_some() {
-                        month_updates.push((w.id, st.month_base.clone(), std::mem::take(&mut st.month_changed)));
-                    }
                 }
                 if w.extra_topic().is_some_and(|f| topic_matches(f, &topic)) {
                     self.states.entry(w.id).or_default().on_month_message(w, &payload);
                 }
             }
         }
-        // Energy meters: keep the month's starting point in the settings.
-        for (id, base, changed) in month_updates {
-            if let Some(w) = self.cfg.dashboards.iter_mut().flat_map(|d| d.widgets.iter_mut()).find(|w| w.id == id) {
-                w.month_base = base;
-                self.dirty |= changed;
-            }
-        }
         self.flush_script_actions();
         self.shared_dashboard_message(&topic, &payload, size);
+        if !self.explorer_wants(&topic) {
+            let msg = Msg { ts, payload, qos, retain, size };
+            self.others.add(&topic, msg, MAX_TOPICS);
+            return;
+        }
         if !self.log_pause {
             let f = self.log_filter.trim().to_lowercase();
             if f.is_empty() || topic.to_lowercase().contains(&f) {
@@ -595,7 +631,7 @@ impl App {
         }
         let st = self.states.entry(id).or_default();
         let mut msgs: Vec<(&str, &Msg)> = Vec::new();
-        for node in &self.tree.nodes {
+        for node in self.tree.nodes.iter().chain(&self.others.nodes) {
             if node.count > 0 && topic_matches(filter, &node.path) {
                 let take = if matches!(w.kind, Kind::Chart | Kind::Log) { node.history.len() } else { 1 };
                 for m in node.history.iter().rev().take(take) {
@@ -608,7 +644,7 @@ impl App {
             deliver(self.engine.as_ref(), w, st, topic, &m.payload, m.ts);
         }
         if let Some(f) = w.extra_topic() {
-            for node in &self.tree.nodes {
+            for node in self.tree.nodes.iter().chain(&self.others.nodes) {
                 if let Some(m) = node.history.back().filter(|_| topic_matches(f, &node.path)) {
                     st.on_month_message(w, &m.payload);
                 }
@@ -927,7 +963,7 @@ impl App {
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            for (tab, name) in [(Tab::Explorer, "Explorer"), (Tab::Dashboard, "Dashboard"), (Tab::Rules, "Rules"), (Tab::History, "History"), (Tab::Connection, "Connection")] {
+            for (tab, name) in [(Tab::Explorer, "Explorer"), (Tab::Dashboard, "Dashboard"), (Tab::Rules, "Rules"), (Tab::History, "History"), (Tab::Connection, "Connection"), (Tab::Help, "Help")] {
                 ui.selectable_value(&mut self.tab, tab, RichText::new(format!("  {name}  ")).size(15.0));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1470,7 +1506,7 @@ impl App {
             }
             if ui.button("New alert rule\u{2026}").on_hover_text("Watch this topic and raise an alert (Rules tab)").clicked() {
                 let last = self.tree.nodes[idx].history.back().map(|m| decode_payload(&m.payload));
-                self.new_rule_for(&path, last.as_deref());
+                self.new_rule_for(&path, "", last.as_deref());
             }
             if ui
                 .add_enabled(has_msg && self.link.connected, egui::Button::new("Clear retained\u{2026}"))
@@ -1483,22 +1519,43 @@ impl App {
         ui.separator();
 
         let node = &self.tree.nodes[idx];
-        let key = (idx, node.count);
+        // The message picked in the list below, while it is still kept.
+        let picked = self.detail_pick.filter(|p| p.0 == idx).and_then(|(_, ts)| node.history.iter().position(|m| m.ts == ts));
+        if picked.is_none() {
+            self.detail_pick = None;
+        }
+        let shown = picked.unwrap_or(node.history.len().saturating_sub(1));
+        // While an older message is shown, new ones don't replace it.
+        let key = (idx, if picked.is_some() { u64::MAX - shown as u64 } else { node.count });
         if self.detail_cache.as_ref().map(|c| (c.0, c.1)) != Some(key) {
-            let text = node.history.back().map(|m| pretty(&m.payload)).unwrap_or_default();
-            self.detail_cache = Some((idx, node.count, text));
+            let text = node.history.get(shown).map(|m| decode_payload(&m.payload)).unwrap_or_default();
+            self.detail_cache = Some((key.0, key.1, crate::jsonview::JsonDoc::new(text)));
         }
         let node = &self.tree.nodes[idx];
-        let pretty_text = &self.detail_cache.as_ref().expect("filled above").2;
+        let doc = &self.detail_cache.as_ref().expect("filled above").2;
+        let mut copied = None;
+        let mut pick = None;
+        // From the JSON viewer: (record it?, field) - else a rule.
+        let mut field_act: Option<(bool, String)> = None;
+        let records = self.cfg.records.clone();
         egui::ScrollArea::vertical().id_salt("details").auto_shrink([false; 2]).show(ui, |ui| {
             ui.strong("Topic");
             ui.label(RichText::new(&path).monospace());
             ui.add_space(8.0);
-            let Some(last) = node.history.back() else {
+            let Some(last) = node.history.get(shown) else {
                 ui.label("No message received on this exact topic yet. It is a branch \u{2013} open it to see the topics below.");
                 return;
             };
-            ui.strong("Last message");
+            ui.horizontal(|ui| {
+                if picked.is_some() {
+                    ui.strong("Earlier message");
+                    if ui.small_button("Show the newest").clicked() {
+                        pick = Some(None);
+                    }
+                } else {
+                    ui.strong("Last message");
+                }
+            });
             ui.label(format!(
                 "Received: {}\nQoS: {}    Retained: {}    Size: {} bytes\nMessages seen: {}",
                 fmt_datetime(last.ts),
@@ -1509,26 +1566,44 @@ impl App {
             ));
             ui.add_space(8.0);
             ui.strong("Payload");
-            egui::Frame::new()
-                .fill(ui.visuals().extreme_bg_color)
-                .inner_margin(6.0)
-                .corner_radius(4.0)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(pretty_text).monospace()).wrap());
-                });
+            copied = crate::jsonview::show_with(ui, ("explorer", &path), doc, |ui, field| {
+                let recorded = records.iter().any(|r| r.enabled && r.filter.trim() == path && r.fields.iter().any(|f| f.trim() == field));
+                if recorded {
+                    ui.add_enabled(false, egui::Button::new("\u{25cf} Recorded").small());
+                } else if ui.small_button("Record this field").on_hover_text("Save this field's values to the history database (History tab)").clicked() {
+                    field_act = Some((true, field.to_string()));
+                }
+                if ui.small_button("Alert on this field\u{2026}").on_hover_text("A new alert rule watching this field (Rules tab)").clicked() {
+                    field_act = Some((false, field.to_string()));
+                }
+            });
             if last.size > last.payload.len() {
                 ui.label(RichText::new(format!("[cut: only the first {} bytes are kept]", last.payload.len())).weak());
             }
             ui.add_space(8.0);
             ui.strong("History (newest first)");
-            for m in node.history.iter().rev() {
-                ui.add(
-                    egui::Label::new(RichText::new(format!("{}  {}", fmt_time(m.ts), preview(&m.payload, 100))).monospace())
-                        .truncate(),
-                );
+            ui.label(RichText::new("Click a message to show it above.").weak().small());
+            for (i, m) in node.history.iter().enumerate().rev() {
+                let text = RichText::new(format!("{}  {}", fmt_time(m.ts), preview(&m.payload, 100))).monospace();
+                if ui.add(egui::Button::selectable(i == shown, text).truncate()).clicked() {
+                    pick = Some((i + 1 < node.history.len()).then_some((idx, m.ts)));
+                }
             }
         });
+        if let Some(p) = pick {
+            self.detail_pick = p;
+        }
+        if let Some(n) = copied {
+            self.info = n;
+        }
+        if let Some((record, field)) = field_act {
+            if record {
+                self.record_field(&path, &field);
+            } else {
+                let last = self.detail_cache.as_ref().and_then(|c| c.2.value.as_ref()).and_then(|v| crate::jsonview::lookup(v, &field)).map(crate::jsonview::value_text);
+                self.new_rule_for(&path, &field, last.as_deref());
+            }
+        }
     }
 
     fn live_log(&mut self, ui: &mut egui::Ui) {
@@ -1722,6 +1797,7 @@ impl eframe::App for App {
         self.frames += 1;
         self.poll_network(ctx);
         self.sync_watch(ctx);
+        self.help_requests(ctx);
 
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| self.tab_bar(ui));
         self.alert_banner(ctx);
@@ -1733,6 +1809,7 @@ impl eframe::App for App {
             Tab::Rules => self.rules_tab(ui),
             Tab::History => self.history_tab(ui),
             Tab::Connection => self.connection_tab(ui),
+            Tab::Help => self.help_tab(ui),
         });
 
         let mut actions = Vec::new();
@@ -1755,6 +1832,7 @@ impl eframe::App for App {
             Tab::Rules => "rules",
             Tab::History => "history",
             Tab::Connection => "connection",
+            Tab::Help => "help",
         };
         if self.cfg.last_tab != tab_name {
             self.cfg.last_tab = tab_name.into();

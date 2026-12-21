@@ -115,41 +115,62 @@ impl WState {
 /// enough for what it returns.
 fn keep_of(cfg: &WidgetCfg) -> usize {
     let k = cfg.history.clamp(2, 100_000) as usize;
-    if cfg.from_db && cfg.series.trim().is_empty() { k.max(DB_POINTS * 2) } else { k }
+    if cfg.from_db { k.max(DB_POINTS * 2) } else { k }
 }
 
 /// Points asked from the database per series.
 pub const DB_POINTS: usize = 400;
 
+/// Which recorded series a chart wants, and the name each gets on the
+/// chart: recorded series name -> chart series name (None = not wanted).
+pub type DbPick = Box<dyn Fn(&str) -> Option<String> + Send>;
+
 /// A chart that starts with recorded values: what to ask the history
-/// database for (topic filter, from when), once.
-pub fn db_request(cfg: &WidgetCfg, st: &mut WState, now: f64) -> Option<(String, f64)> {
-    if cfg.kind != Kind::Chart || !cfg.from_db || !cfg.series.trim().is_empty() || st.db_asked {
+/// database for (which series, from when), once.
+pub fn db_request(cfg: &WidgetCfg, st: &mut WState, now: f64) -> Option<(DbPick, f64)> {
+    if cfg.kind != Kind::Chart || !cfg.from_db || st.db_asked {
         return None;
     }
-    let t = cfg.sub_topic.trim();
-    if !valid_filter(t) {
+    let t = cfg.sub_topic.trim().to_string();
+    if !valid_filter(&t) {
         return None;
     }
     st.db_asked = true;
     let span = if cfg.span_min > 0 { cfg.span_min as f64 * 60.0 } else { 86400.0 };
-    Some((t.to_string(), now - span))
+    let jp = cfg.json_path.trim().to_string();
+    let configured: Vec<(String, String)> = series_cfg(&cfg.series).into_iter().map(|(l, p, _)| (l, p)).collect();
+    let title = if cfg.title.is_empty() { "value".to_string() } else { cfg.title.clone() };
+    let pick: DbPick = Box::new(move |name: &str| {
+        let (topic, field) = crate::history::split_series(name);
+        let field = field.unwrap_or("");
+        if !configured.is_empty() {
+            // Label=path lines: the fields recorded of this one topic.
+            return (topic == t).then(|| configured.iter().find(|(_, p)| p == field).map(|(l, _)| l.clone())).flatten();
+        }
+        if t.contains(['#', '+']) {
+            return (field == jp && topic_matches(&t, topic)).then(|| series_name_for_topic(&t, topic));
+        }
+        if topic != t {
+            return None;
+        }
+        if field == jp {
+            Some(title.clone())
+        } else if jp.is_empty() {
+            // A JSON message without a path: one series per recorded field.
+            Some(field.to_string())
+        } else {
+            None
+        }
+    });
+    Some((pick, now - span))
 }
 
-/// Recorded values (per topic) in front of the live ones.
+/// Recorded values (per chart series) in front of the live ones.
 pub fn db_fill(cfg: &WidgetCfg, st: &mut WState, data: Vec<(String, Vec<(f64, f64)>)>) {
     // The chart's own history file first, or it would replace these later.
     ensure_loaded(cfg, st);
     let keep = keep_of(cfg);
-    let wild = cfg.sub_topic.contains(['#', '+']);
-    for (topic, pts) in data {
-        let name = if wild {
-            series_name_for_topic(&cfg.sub_topic, &topic)
-        } else if cfg.title.is_empty() {
-            "value".to_string()
-        } else {
-            cfg.title.clone()
-        };
+    for (name, pts) in data {
         let s = st.series_mut(&name);
         let first = s.pts.front().map_or(f64::INFINITY, |p| p.0);
         for p in pts.into_iter().rev().filter(|p| p.0 < first) {
@@ -496,7 +517,7 @@ fn history_path(id: u64) -> PathBuf {
 
 /// Does this widget keep anything on disk?
 pub fn persists(cfg: &WidgetCfg) -> bool {
-    cfg.id < POPUP_BASE && ((cfg.kind == Kind::Chart && cfg.persist) || cfg.kind == Kind::Energy)
+    cfg.id < POPUP_BASE && ((cfg.kind == Kind::Chart && cfg.persist) || (cfg.kind == Kind::Energy && super::meter_series(cfg).is_none()))
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -513,7 +534,8 @@ pub fn ensure_loaded(cfg: &WidgetCfg, st: &mut WState) {
         return;
     }
     st.hist_loaded = true;
-    if !persists(cfg) {
+    // Energy meters read their old file too, to move it into the database.
+    if !persists(cfg) && cfg.kind != Kind::Energy {
         return;
     }
     let Ok(text) = std::fs::read_to_string(history_path(cfg.id)) else { return };
@@ -597,7 +619,7 @@ impl WState {
 
 /// Use per day, from the first reading of each day to the first of the
 /// next (or the latest reading, for the last day).
-pub(super) fn daily_use(days: &BTreeMap<String, (f64, f64)>) -> Vec<(String, f64)> {
+pub fn daily_use(days: &BTreeMap<String, (f64, f64)>) -> Vec<(String, f64)> {
     let v: Vec<(&String, &(f64, f64))> = days.iter().collect();
     v.iter()
         .enumerate()
@@ -608,12 +630,43 @@ pub(super) fn daily_use(days: &BTreeMap<String, (f64, f64)>) -> Vec<(String, f64
         .collect()
 }
 
-pub(super) fn monthly_use(days: &BTreeMap<String, (f64, f64)>) -> Vec<(String, f64)> {
+pub fn monthly_use(days: &BTreeMap<String, (f64, f64)>) -> Vec<(String, f64)> {
     let mut m: BTreeMap<String, f64> = BTreeMap::new();
     for (k, v) in daily_use(days) {
         *m.entry(k[..7.min(k.len())].to_string()).or_default() += v;
     }
     m.into_iter().collect()
+}
+
+/// Use in `month` ("2026-12") and, when the readings start later than the
+/// 1st with nothing from the month before, the day they start.
+pub fn month_use(days: &BTreeMap<String, (f64, f64)>, month: &str) -> Option<(f64, Option<String>)> {
+    if days.is_empty() {
+        return None;
+    }
+    let total = monthly_use(days).into_iter().find(|(m, _)| m == month).map_or(0.0, |(_, v)| v);
+    let first = days.keys().next()?;
+    let partial = (first.starts_with(month) && !first.ends_with("-01")).then(|| first.clone());
+    Some((total, partial))
+}
+
+/// The energy meter's old file, once its readings are in the database.
+pub fn retire_file(id: u64) {
+    let p = history_path(id);
+    if p.exists() {
+        let _ = std::fs::rename(&p, p.with_extension("json.imported"));
+    }
+}
+
+/// Day readings from the database, merged with those seen since starting.
+pub fn merge_days(st: &mut WState, db: BTreeMap<String, (f64, f64)>) {
+    for (d, (first, last)) in db {
+        let e = st.energy_days.entry(d).or_insert((first, last));
+        e.0 = first;
+        if e.1 < last {
+            e.1 = last;
+        }
+    }
 }
 
 /// Bars below the meter; a click switches between days and months.
@@ -714,13 +767,46 @@ pub(super) fn editor_rows(ui: &mut egui::Ui, c: &mut WidgetCfg) {
     ui.end_row();
     ui.label("");
     ui.horizontal(|ui| {
-        let ok = c.series.trim().is_empty();
-        ui.add_enabled(ok, egui::Checkbox::new(&mut c.from_db, "Start with the recorded values"))
-            .on_hover_text("Fill the chart from the history database (the topic must be recorded: History tab), over the time shown (\u{201c}show last\u{201d}, or 24 hours)")
-            .on_disabled_hover_text("Only for charts without a Series list: the database records one value per topic");
+        ui.checkbox(&mut c.from_db, "Start with the recorded values").on_hover_text(
+            "Fill the chart from the history database over the time shown (\u{201c}show last\u{201d}, or 24 hours). \
+             The topic must be recorded (History tab); with a JSON path or a Series list, record those paths as its fields.",
+        );
     });
     ui.end_row();
     display_rows(ui, c);
+}
+
+#[cfg(test)]
+mod db_tests {
+    use super::*;
+
+    fn pick(cfg: &WidgetCfg) -> DbPick {
+        db_request(cfg, &mut WState::default(), 1000.0).unwrap().0
+    }
+
+    #[test]
+    fn charts_pick_recorded_series() {
+        let mut c = WidgetCfg::new(Kind::Chart, 1);
+        c.from_db = true;
+        c.sub_topic = "home/+/temp".into();
+        let p = pick(&c);
+        assert_eq!(p("home/kitchen/temp").as_deref(), Some("kitchen"));
+        assert_eq!(p("home/kitchen/temp#x"), None);
+        c.sub_topic = "plug/1".into();
+        c.title = "Plug".into();
+        let p = pick(&c);
+        assert_eq!(p("plug/1").as_deref(), Some("Plug"));
+        assert_eq!(p("plug/1#power").as_deref(), Some("power"));
+        assert_eq!(p("plug/2"), None);
+        c.json_path = "power".into();
+        let p = pick(&c);
+        assert_eq!(p("plug/1#power").as_deref(), Some("Plug"));
+        assert_eq!(p("plug/1"), None);
+        c.series = "Watts=power\nVolts=volts=orange".into();
+        let p = pick(&c);
+        assert_eq!(p("plug/1#volts").as_deref(), Some("Volts"));
+        assert_eq!(p("plug/1#current"), None);
+    }
 }
 
 #[cfg(test)]

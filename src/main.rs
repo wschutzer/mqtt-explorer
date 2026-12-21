@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! MQTT Explorer - native Linux GUI.
 //!
-//! Tabs:
+//! Tabs (the manual, docs/, is shown in the Help tab; help.rs):
 //!   * Explorer   - browse topics as a tree, inspect payloads, publish.
 //!   * Dashboard  - build panels of widgets (buttons, switches, sliders,
 //!                  gauges, charts, ...) bound to MQTT topics.
@@ -16,6 +16,8 @@ mod theme;
 mod config;
 mod dashboard;
 mod history;
+mod help;
+mod jsonview;
 mod mqtt;
 mod rules;
 mod watch;
@@ -30,14 +32,33 @@ fn main() -> eframe::Result<()> {
     }
     if std::env::args().any(|a| a == "--help" || a == "-h") {
         println!(
-            "mqtt-explorer {}\n\nMQTT explorer and widget dashboard.\nSettings: {}",
+            "mqtt-explorer {}\n\nMQTT explorer and widget dashboard.\nSettings: {}\n\n\
+             mqtt-explorer --docs-html DIR    write the manual as web pages\n\
+             mqtt-explorer --scan-cameras     list cameras on the local network\n\
+             CAMERA_PASSWORD=... mqtt-explorer --find-streams HOST[:PORT] [USER]",
             env!("CARGO_PKG_VERSION"),
             config::config_path().display()
         );
         return Ok(());
     }
-    // Camera checks without the window (same code as "Find streams").
     let args: Vec<String> = std::env::args().collect();
+    // The manual as web pages.
+    if args.get(1).map(String::as_str) == Some("--docs-html") {
+        let Some(out) = args.get(2) else {
+            eprintln!("usage: mqtt-explorer --docs-html DIR");
+            std::process::exit(2);
+        };
+        let res = help::docs_dir().ok_or_else(|| "the manual isn't installed next to the program".to_string()).and_then(|d| help::load(&d)).and_then(|d| help::write_html(&d, std::path::Path::new(out)));
+        match res {
+            Ok(index) => println!("{}", index.display()),
+            Err(e) => {
+                eprintln!("mqtt-explorer: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    // Camera checks without the window (same code as "Find streams").
     if args.get(1).map(String::as_str) == Some("--scan-cameras") {
         let base = camera::local_ipv4();
         let onvif = camera::onvif_discover(std::time::Duration::from_secs(3));

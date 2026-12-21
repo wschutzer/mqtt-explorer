@@ -17,9 +17,11 @@ for a in "$@"; do
   esac
 done
 BIN="$PREFIX/bin"; APPS="$PREFIX/share/applications"; ICONS="$PREFIX/share/icons/hicolor/scalable/apps"
+DOCS="$PREFIX/share/doc/mqtt-explorer"
 
 if [ "$UNINSTALL" = 1 ]; then
   rm -f "$BIN/mqtt-explorer" "$APPS/mqtt-explorer.desktop" "$ICONS/mqtt-explorer.svg"
+  rm -rf "$DOCS"
   echo "Removed MQTT Explorer from $PREFIX (settings in ~/.config/mqtt-explorer were kept)."
   exit 0
 fi
@@ -41,7 +43,11 @@ fi
 install -Dm755 "$EXE" "$BIN/mqtt-explorer"
 install -Dm644 packaging/mqtt-explorer.desktop "$APPS/mqtt-explorer.desktop"
 install -Dm644 packaging/mqtt-explorer.svg "$ICONS/mqtt-explorer.svg"
+# The manual, read by the Help tab (and by any Markdown viewer).
+rm -rf "$DOCS"
+install -d "$DOCS"
+install -m644 docs/*.md "$DOCS/"
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$APPS" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$PREFIX/share/icons/hicolor" 2>/dev/null || true
-echo "Installed $BIN/mqtt-explorer and a menu entry (Internet / Programming)."
+echo "Installed $BIN/mqtt-explorer, the manual ($DOCS) and a menu entry (Internet / Programming)."
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "Note: $BIN is not in your PATH." ;; esac

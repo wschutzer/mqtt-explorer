@@ -7,7 +7,7 @@
 use crate::util::*;
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Id, Key, Label, Layout, Painter,
-    Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, UiBuilder,
+    Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, UiBuilder, Vec2,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +19,7 @@ mod native;
 mod video;
 pub use video::{sweep as video_sweep, without_secrets};
 pub use manage::save_snapshot;
-pub use chart::{clear as clear_history, db_fill, db_request, DB_POINTS, ensure_loaded as ensure_history, save_dirty as save_history};
+pub use chart::{clear as clear_history, daily_use, db_fill, db_request, merge_days as merge_energy_days, monthly_use, retire_file as retire_energy_file, DB_POINTS, ensure_loaded as ensure_history, save_dirty as save_history};
 mod inputs;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
@@ -273,6 +273,16 @@ pub struct MonthBase {
     pub last: f64,
 }
 
+/// The history series an energy meter's readings are saved to: its topic
+/// and JSON field. None when they can't be (a wildcard topic, or an "on
+/// receive" script that changes the value); such a meter keeps its day
+/// readings in a file of its own.
+pub fn meter_series(cfg: &WidgetCfg) -> Option<String> {
+    let t = cfg.sub_topic.trim();
+    (cfg.kind == Kind::Energy && cfg.id < POPUP_BASE && crate::util::valid_topic(t) && cfg.on_receive.trim().is_empty())
+        .then(|| crate::history::series_name(t, cfg.json_path.trim()))
+}
+
 fn month_key(ts: f64) -> String {
     use chrono::TimeZone;
     chrono::Local
@@ -468,7 +478,10 @@ pub struct WidgetCfg {
     /// Energy meter: topic with the monthly total (empty = worked out from the total).
     pub month_topic: String,
     pub month_json_path: String,
-    /// Energy meter: total at the start of the month (kept in the settings).
+    /// Older settings: where the month's count started. The month is now
+    /// worked out from the day readings in the history database; read but
+    /// no longer saved.
+    #[serde(skip_serializing)]
     pub month_base: Option<MonthBase>,
     /// JavaScript run for every incoming message (see script.rs).
     pub on_receive: String,
@@ -1042,7 +1055,7 @@ pub struct WState {
     /// The history database was asked for this chart's past values.
     db_asked: bool,
     /// Energy: first and last reading of each day; bars showing months.
-    energy_days: std::collections::BTreeMap<String, (f64, f64)>,
+    pub energy_days: std::collections::BTreeMap<String, (f64, f64)>,
     energy_months: Option<bool>,
     log: VecDeque<String>,
     color: [u8; 3],
@@ -1067,9 +1080,10 @@ pub struct WState {
     extras: Vec<Option<String>>,
     disc_angle: f32,
     disc_t: f64,
-    pub month_base: Option<MonthBase>,
-    /// The month base changed and should be saved.
-    pub month_changed: bool,
+    /// Energy meter: day readings asked from the history database.
+    pub energy_db_asked: bool,
+    /// Analog meter: needle position (0..1 of the scale), speed, and when.
+    needle: Option<(f32, f32, f64)>,
     month_value: Option<f64>,
     /// Set by an "on display" script.
     pub disp_text: Option<String>,
@@ -1257,29 +1271,7 @@ impl WState {
             }
             self.energy_inc = Some((ts, v));
         }
-        let prev = self.energy_last.map(|(_, lv)| lv);
         self.energy_last = Some((ts, v));
-        // Monthly total, counted from the reading at the start of the month.
-        if cfg.show_month && cfg.month_topic.trim().is_empty() {
-            if self.month_base.is_none() {
-                self.month_base = cfg.month_base.clone();
-            }
-            let key = month_key(ts);
-            let base = match self.month_base.take() {
-                Some(b) if b.month == key => b,
-                Some(old) => {
-                    // A new month: it starts where the last one ended.
-                    let start = prev.unwrap_or(old.last).min(v);
-                    self.month_changed = true;
-                    MonthBase { month: key, value: start, exact: true, since: ts, last: v }
-                }
-                None => {
-                    self.month_changed = true;
-                    MonthBase { month: key, value: v, exact: false, since: ts, last: v }
-                }
-            };
-            self.month_base = Some(MonthBase { last: v, ..base });
-        }
     }
 
     /// A message on the energy meter's monthly-total topic.
@@ -1295,14 +1287,16 @@ impl WState {
         }
     }
 
-    /// This month's consumption, if known.
-    fn month_total(&self, cfg: &WidgetCfg) -> Option<f64> {
+    /// This month's consumption, if known, and the day it is counted from
+    /// when the readings don't reach back to the start of the month.
+    fn month_total(&self, cfg: &WidgetCfg, now: f64) -> (Option<f64>, Option<String>) {
         if !cfg.month_topic.trim().is_empty() {
-            return self.month_value;
+            return (self.month_value, None);
         }
-        let b = self.month_base.as_ref()?;
-        let (ts, v) = self.energy_last?;
-        (month_key(ts) == b.month).then(|| (v - b.value).max(0.0))
+        match chart::month_use(&self.energy_days, &month_key(now)) {
+            Some((v, from)) => (Some(v), from),
+            None => (None, None),
+        }
     }
 
     /// Current power and its unit: measured if the widget has a power field,
@@ -2491,9 +2485,11 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
             // Slightly past the ends = pegged needle, like a real meter.
             // No reading yet: rest at zero (the middle of a centre-zero scale).
             let rest = if lo < 0.0 && hi > 0.0 { (-lo / (hi - lo)) as f32 } else { 0.0 };
-            let target = val.map(|v| ((v - lo) / (hi - lo)).clamp(-0.03, 1.03) as f32).unwrap_or(rest);
-            let swing = [0.4, 0.25, 0.0][animation_level() as usize];
-            let needle = ui.ctx().animate_value_with_time(Id::new(("needle", cfg.id)), target, swing);
+            let target = val.map(|v| ((v - lo) / (hi - lo)).clamp(-0.06, 1.06) as f32).unwrap_or(rest);
+            let (needle, moving) = needle_step(&mut st.needle, target, now, animation_level());
+            if moving {
+                animate_frame(ui, r, 16, 50);
+            }
             draw_meter(&ui.painter_at(r), ui.visuals(), r, cfg, val, needle);
         }
 
@@ -2527,17 +2523,15 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
                 st.disc_angle = (st.disc_angle + (rev_s * dt * std::f64::consts::TAU) as f32) % std::f32::consts::TAU;
                 animate_frame(ui, r, 50, 250); // disc: 20 (economy 4) frames a second
             }
-            let month = if cfg.show_month { Some(st.month_total(cfg)) } else { None };
-            let partial = cfg.month_topic.trim().is_empty()
-                && st.month_base.as_ref().is_some_and(|b| !b.exact && month.flatten().is_some());
-            let since = st.month_base.as_ref().map(|b| b.since).unwrap_or(0.0);
+            let (total, partial) = st.month_total(cfg, now);
+            let month = cfg.show_month.then_some(total);
             let extras: Vec<String> = st.extras.iter().flatten().cloned().collect();
             let has_extras = !extra_fields(&cfg.extra_fields).is_empty();
             draw_energy(
                 &ui.painter_at(r),
                 r,
                 cfg,
-                EnergyView { value: shown, power, disc_angle: st.disc_angle, month, partial_since: partial.then_some(since), extras, has_extras },
+                EnergyView { value: shown, power, disc_angle: st.disc_angle, month, partial_since: partial, extras, has_extras },
             );
         }
 
@@ -2983,6 +2977,53 @@ fn meter_marks(int_scale: bool, lo: f64, hi: f64, ticks: u32, minor: u32) -> (Ve
     (marks, step)
 }
 
+/// The stops a needle can't swing past (fractions of the scale).
+const NEEDLE_STOPS: (f32, f32) = (-0.035, 1.035);
+
+/// Move a meter's needle towards `target` like a real moving-coil movement:
+/// a damped spring, which overshoots a little and settles (economy: no
+/// overshoot; animations off: straight there). It bounces off the stops.
+/// Returns the position and whether it is still moving.
+fn needle_step(state: &mut Option<(f32, f32, f64)>, target: f32, now: f64, level: u8) -> (f32, bool) {
+    let target = target.clamp(NEEDLE_STOPS.0, NEEDLE_STOPS.1);
+    let (mut pos, mut vel, t0) = state.unwrap_or((target, 0.0, now));
+    if level >= 2 {
+        *state = Some((target, 0.0, now));
+        return (target, false);
+    }
+    // Natural frequency about 1.3 Hz; damping a bit under critical.
+    let (omega, zeta) = if level == 1 { (9.0_f32, 1.0_f32) } else { (8.0, 0.55) };
+    let mut left = (now - t0).clamp(0.0, 0.5) as f32;
+    while left > 0.0 {
+        let dt = left.min(0.004);
+        left -= dt;
+        let acc = omega * omega * (target - pos) - 2.0 * zeta * omega * vel;
+        vel += acc * dt;
+        pos += vel * dt;
+        if pos < NEEDLE_STOPS.0 || pos > NEEDLE_STOPS.1 {
+            pos = pos.clamp(NEEDLE_STOPS.0, NEEDLE_STOPS.1);
+            vel = -vel * 0.25;
+        }
+    }
+    let moving = (target - pos).abs() > 0.0005 || vel.abs() > 0.002;
+    if !moving {
+        pos = target;
+        vel = 0.0;
+    }
+    *state = Some((pos, vel, now));
+    (pos, moving)
+}
+
+/// A slotted screw head.
+fn screw(p: &Painter, c: Pos2, r: f32, angle: f32) {
+    p.circle_filled(c + vec2(0.4, 0.6), r, Color32::from_black_alpha(60));
+    p.circle_filled(c, r, Color32::from_rgb(0x9a, 0x96, 0x8c));
+    p.circle_filled(c - vec2(r * 0.25, r * 0.25), r * 0.55, Color32::from_rgb(0xc4, 0xc0, 0xb6));
+    p.circle_stroke(c, r, Stroke::new(0.8_f32, Color32::from_rgb(0x5c, 0x58, 0x50)));
+    let d = vec2(angle.cos(), angle.sin()) * r * 0.85;
+    p.line_segment([c - d, c + d], Stroke::new((r * 0.3).max(1.0), Color32::from_rgb(0x3a, 0x38, 0x34)));
+}
+
 /// Where the dial of a panel meter goes inside its face.
 struct Dial {
     pivot: Pos2,
@@ -3084,8 +3125,32 @@ fn draw_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val
         p.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional((rect.height() * 0.5).clamp(10.0, 16.0)), color);
         return;
     }
-    p.rect_filled(face, CornerRadius::same(6), paper);
-    p.rect_stroke(face, CornerRadius::same(6), Stroke::new(3.0_f32, Color32::from_rgb(0x2a, 0x2a, 0x2a)), StrokeKind::Outside);
+    // The case: a dark moulded bezel round a window onto the scale plate.
+    let bezel_w = (face.height().min(face.width()) * 0.05).clamp(2.0, 7.0);
+    let case = face;
+    let face = case.shrink(bezel_w);
+    p.rect_filled(case, CornerRadius::same(7), Color32::from_rgb(0x1c, 0x1d, 0x20));
+    vgrad(&p.with_clip_rect(case.shrink(1.0)), Rect::from_min_max(case.min, pos2(case.right(), case.top() + bezel_w)), Color32::from_rgb(0x3a, 0x3c, 0x41), Color32::from_rgb(0x1c, 0x1d, 0x20));
+    p.rect_stroke(case, CornerRadius::same(7), Stroke::new(1.0_f32, Color32::from_rgb(0x55, 0x57, 0x5c)), StrokeKind::Inside);
+    p.rect_filled(face, CornerRadius::same(3), paper);
+    // The bezel's shadow on the plate, deepest at the top.
+    {
+        let sp = p.with_clip_rect(face.intersect(p.clip_rect()));
+        let sh = (face.height() * 0.09).clamp(3.0, 12.0);
+        vgrad(&sp, Rect::from_min_max(face.min, pos2(face.right(), face.top() + sh)), Color32::from_black_alpha(70), Color32::TRANSPARENT);
+        let sw = sh * 0.5;
+        let mut m = egui::Mesh::default();
+        for (x0, x1) in [(face.left(), face.left() + sw), (face.right(), face.right() - sw)] {
+            let i = m.vertices.len() as u32;
+            m.colored_vertex(pos2(x0, face.top()), Color32::from_black_alpha(45));
+            m.colored_vertex(pos2(x1, face.top()), Color32::TRANSPARENT);
+            m.colored_vertex(pos2(x1, face.bottom()), Color32::TRANSPARENT);
+            m.colored_vertex(pos2(x0, face.bottom()), Color32::from_black_alpha(45));
+            m.add_triangle(i, i + 1, i + 2);
+            m.add_triangle(i, i + 2, i + 3);
+        }
+        sp.add(Shape::mesh(m));
+    }
 
     let d = Dial::new(face, label_w_at(Dial::font(face.height())));
     let (pivot, radius, font, major_len) = (d.pivot, d.radius, d.font, d.major_len);
@@ -3099,8 +3164,17 @@ fn draw_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val
         (0..=40).map(|i| at(f0 + (f1 - f0) * i as f32 / 40.0, r)).collect()
     };
 
-    // Colored zone bands just inside the scale line.
+    // Mirror strip under the scale (it stops parallax errors on real
+    // meters): silver, with a lighter streak.
     let band_w = (radius * 0.07).clamp(3.0, 9.0);
+    if radius > 45.0 && !d.hidden || radius > 70.0 {
+        let mw = (radius * 0.045).clamp(2.5, 6.0);
+        let mr = radius - band_w - 2.0 - mw / 2.0;
+        p.add(Shape::line(arc(0.0, 1.0, mr), Stroke::new(mw, Color32::from_rgb(0xb4, 0xb8, 0xbc))));
+        p.add(Shape::line(arc(0.0, 1.0, mr + mw * 0.2), Stroke::new(mw * 0.3, Color32::from_rgb(0xe6, 0xe9, 0xec))));
+        p.add(Shape::line(arc(0.0, 1.0, mr - mw / 2.0), Stroke::new(0.6_f32, ink.gamma_multiply(0.5))));
+    }
+    // Colored zone bands just inside the scale line.
     for (a, b, c) in &zones {
         let fa = ((a.max(lo) - lo) / (hi - lo)) as f32;
         let fb = ((b.min(hi) - lo) / (hi - lo)) as f32;
@@ -3110,10 +3184,13 @@ fn draw_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val
     }
     p.add(Shape::line(arc(0.0, 1.0, radius), Stroke::new(1.5_f32, ink)));
 
-    // Ticks outside the scale line, numbers above them.
-    for &(v, major) in &marks {
+    // Ticks outside the scale line (longer at the halfway minor mark),
+    // numbers above them.
+    let per = minor as usize + 1;
+    for (i, &(v, major)) in marks.iter().enumerate() {
         let f = ((v - lo) / (hi - lo)) as f32;
-        let (len, w) = if major { (major_len, 1.6_f32) } else { (major_len * 0.5, 1.0_f32) };
+        let half = per % 2 == 0 && i % per == per / 2;
+        let (len, w) = if major { (major_len, 1.6_f32) } else if half { (major_len * 0.72, 1.2_f32) } else { (major_len * 0.45, 0.9_f32) };
         p.line_segment([at(f, radius), at(f, radius + len)], Stroke::new(w, ink));
         if major && labels {
             p.text(at(f, radius + major_len + font * 0.75), Align2::CENTER_CENTER, tick_label(v, step), FontId::proportional(font), ink);
@@ -3136,13 +3213,59 @@ fn draw_meter(p: &Painter, vis: &egui::Visuals, rect: Rect, cfg: &WidgetCfg, val
         p.text(pos2(pivot.x, y), Align2::CENTER_CENTER, cfg.unit.trim(), FontId::proportional(size), ink.gamma_multiply(0.7));
     }
 
-    // Needle, with a counterweight and pivot cap when the pivot shows.
-    let red = Color32::from_rgb(0xc8, 0x1e, 0x1e);
-    let tip = at(needle, radius * 1.03);
-    let tail = at(needle, -radius * 0.08);
-    p.line_segment([tail, tip], Stroke::new(if d.hidden { 1.6_f32 } else { 2.0 }, red));
+    // Stop pins just past the ends of the scale.
+    if radius > 30.0 {
+        for f in [NEEDLE_STOPS.0 - 0.012, NEEDLE_STOPS.1 + 0.012] {
+            let c = at(f, radius * 0.93);
+            p.circle_filled(c + vec2(0.5, 0.8), (radius * 0.014).max(1.4), Color32::from_black_alpha(50));
+            p.circle_filled(c, (radius * 0.014).max(1.4), Color32::from_rgb(0x50, 0x50, 0x50));
+        }
+    }
+    // Two screws hold the scale plate.
+    let sr = (face.height() * 0.028).clamp(2.0, 4.5);
+    if face.height() > 70.0 && face.width() > 120.0 {
+        screw(p, pos2(face.left() + sr * 2.6, face.bottom() - sr * 2.6), sr, 0.6);
+        screw(p, pos2(face.right() - sr * 2.6, face.bottom() - sr * 2.6), sr, 2.2);
+    }
+    // Accuracy class, as printed on real dials.
+    if labels && face.height() > 110.0 && !d.hidden {
+        let f = (font * 0.75).max(7.0);
+        p.text(pos2(face.left() + sr * 5.5, face.bottom() - sr * 2.6), Align2::LEFT_CENTER, "1.5", FontId::proportional(f), ink.gamma_multiply(0.6));
+    }
+
+    // Needle: a tapered black blade with its shadow on the plate, under a
+    // cover over the movement (when the pivot shows) with the zero screw.
+    let dir = vec2(ang(needle).cos(), ang(needle).sin());
+    let side = vec2(-dir.y, dir.x);
+    let tip = pivot + dir * radius * 1.02;
+    let base_w = (radius * 0.022).clamp(1.2, 3.2);
+    let root = pivot - dir * radius * 0.12;
+    let blade = |off: Vec2| -> Vec<Pos2> {
+        vec![root + side * base_w + off, tip + side * 0.35 + off, tip - side * 0.35 + off, root - side * base_w + off]
+    };
+    let lift = vec2(1.2, 2.2) * (radius / 80.0).clamp(0.6, 1.6);
+    p.add(Shape::convex_polygon(blade(lift), Color32::from_black_alpha(45), Stroke::NONE));
+    p.add(Shape::convex_polygon(blade(Vec2::ZERO), Color32::from_rgb(0x14, 0x14, 0x14), Stroke::NONE));
     if !d.hidden {
-        p.circle_filled(pivot, (radius * 0.05).max(3.0), Color32::from_rgb(0x30, 0x30, 0x30));
+        let cr = (radius * 0.15).clamp(5.0, 26.0);
+        // Dome: dark, lit from the top.
+        p.circle_filled(pivot + vec2(0.0, cr * 0.08), cr, Color32::from_black_alpha(60));
+        p.circle_filled(pivot, cr, Color32::from_rgb(0x22, 0x23, 0x26));
+        p.circle_filled(pivot - vec2(0.0, cr * 0.25), cr * 0.72, Color32::from_rgb(0x2e, 0x30, 0x34));
+        p.circle_stroke(pivot, cr, Stroke::new(1.0_f32, Color32::from_rgb(0x48, 0x4a, 0x50)));
+        if cr > 9.0 {
+            screw(p, pivot + vec2(0.0, cr * 0.35), cr * 0.28, 0.25);
+        }
+    }
+
+    // Glass: a soft diagonal glare across the upper left.
+    {
+        let gp = p.with_clip_rect(face.intersect(p.clip_rect()));
+        let (w, h) = (face.width(), face.height());
+        let a = face.left_top() + vec2(w * 0.08, 0.0);
+        let glare = vec![a, a + vec2(w * 0.32, 0.0), face.left_top() + vec2(w * 0.16, h), face.left_top() + vec2(-w * 0.08, h)];
+        gp.add(Shape::convex_polygon(glare, Color32::from_white_alpha(14), Stroke::NONE));
+        gp.line_segment([face.left_top() + vec2(4.0, 1.5), face.right_top() + vec2(-4.0, 1.5)], Stroke::new(1.0_f32, Color32::from_white_alpha(30)));
     }
 
     // Exact value.
@@ -3388,7 +3511,8 @@ struct EnergyView {
     disc_angle: f32,
     /// None = no month counter; Some(None) = counter without a value yet.
     month: Option<Option<f64>>,
-    partial_since: Option<f64>,
+    /// The month's count starts on this day ("2026-12-14"), not the 1st.
+    partial_since: Option<String>,
     extras: Vec<String>,
     has_extras: bool,
 }
@@ -3507,7 +3631,7 @@ fn draw_energy(p: &Painter, rect: Rect, cfg: &WidgetCfg, view: EnergyView) {
         let label_font = FontId::proportional((h * 0.26).max(9.0));
         let name = chrono::Local::now().format("%B").to_string();
         let label = match partial_since {
-            Some(ts) => format!("{name} (since {})", crate::util::fmt_datetime(ts).split(' ').next().unwrap_or("")),
+            Some(day) => format!("{name} (since the {})", day_ordinal(&day)),
             None => name,
         };
         p.text(pos2(win.left(), y), Align2::LEFT_TOP, label, label_font, soft);
@@ -3518,6 +3642,18 @@ fn draw_energy(p: &Painter, rect: Rect, cfg: &WidgetCfg, view: EnergyView) {
             p.text(pos2(mwin.right() + mh * 0.18, mwin.center().y), Align2::LEFT_CENTER, unit, FontId::proportional(mh * 0.5), ink);
         }
     }
+}
+
+/// "2026-12-14" -> "14th".
+fn day_ordinal(day: &str) -> String {
+    let n: u32 = day.rsplit('-').next().and_then(|d| d.parse().ok()).unwrap_or(0);
+    let suffix = match (n % 10, n % 100) {
+        (1, x) if x != 11 => "st",
+        (2, x) if x != 12 => "nd",
+        (3, x) if x != 13 => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
 }
 
 fn draw_digital(p: &Painter, rect: Rect, cfg: &WidgetCfg, st: &WState, val: Option<f64>, accent: Color32) {
@@ -4407,6 +4543,9 @@ fn script_section(ui: &mut egui::Ui, c: &mut WidgetCfg, tab: &mut ScriptTab) {
     let count = [&c.on_receive, &c.on_display, &c.on_tap, &c.on_timer, &c.on_long].iter().filter(|s| !s.trim().is_empty()).count();
     let title = if count > 0 { format!("Scripts (JavaScript) \u{2013} {count} set") } else { "Scripts (JavaScript)".to_string() };
     egui::CollapsingHeader::new(title).id_salt("scripts").default_open(count > 0).show(ui, |ui| {
+        if ui.link("Guide to scripts (Help tab)").clicked() {
+            crate::help::request(ui.ctx(), "scripting.md");
+        }
         ui.horizontal(|ui| {
             for (t, name, code) in [
                 (ScriptTab::Receive, "On receive", &c.on_receive),
@@ -4526,14 +4665,68 @@ fn multi_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
     ui.end_row();
 }
 
+/// The section of the manual's widgets.md about a widget type.
+pub fn help_anchor(k: Kind) -> &'static str {
+    match k {
+        Kind::Button => "push-button",
+        Kind::Switch => "switch",
+        Kind::Checkbox => "checkbox",
+        Kind::Slider => "slider",
+        Kind::Knob => "knob",
+        Kind::ArcSlider => "circular-slider",
+        Kind::Range => "range",
+        Kind::Stepper => "number-stepper",
+        Kind::Joystick => "joystick",
+        Kind::Date => "date-picker",
+        Kind::Time => "time-picker",
+        Kind::TextInput => "text-input",
+        Kind::Combo => "combo-box",
+        Kind::Radio => "multi-choice-buttons",
+        Kind::Color => "color-picker",
+        Kind::Gauge => "gauge",
+        Kind::Thermometer => "thermometer",
+        Kind::Meter => "analog-meter",
+        Kind::Digital => "digital-readout",
+        Kind::BarMeter => "led-bar-meter",
+        Kind::Energy => "energy-meter",
+        Kind::Light => "light-meter",
+        Kind::Progress => "progress-bar",
+        Kind::Ring => "circular-progress",
+        Kind::Text => "text-and-value",
+        Kind::Led => "led-indicator",
+        Kind::Alarm => "alarm-banner",
+        Kind::Status => "status-dot",
+        Kind::Badge => "badge",
+        Kind::Shape => "icon-and-shape",
+        Kind::Spinner => "busy-spinner",
+        Kind::Clock => "clock",
+        Kind::Chart => "chart",
+        Kind::Log => "message-log",
+        Kind::Table => "data-table",
+        Kind::Timeline => "timeline",
+        Kind::Image => "image",
+        Kind::Qr => "qr-code",
+        Kind::Video => "video-stream",
+        Kind::Code => "code-editor",
+        Kind::Markdown => "markdown-text",
+        Kind::Panel => "panel-and-heading",
+        Kind::Divider => "divider",
+    }
+}
+
 fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
     ui.label("Type");
-    egui::ComboBox::from_id_salt("ed-kind").selected_text(c.kind.label()).height(500.0).show_ui(ui, |ui| {
-        for g in Kind::GROUPS {
-            ui.label(RichText::new(g).small().weak());
-            for k in Kind::ALL.into_iter().filter(|k| k.group() == g) {
-                ui.selectable_value(&mut c.kind, k, k.label());
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("ed-kind").selected_text(c.kind.label()).height(500.0).show_ui(ui, |ui| {
+            for g in Kind::GROUPS {
+                ui.label(RichText::new(g).small().weak());
+                for k in Kind::ALL.into_iter().filter(|k| k.group() == g) {
+                    ui.selectable_value(&mut c.kind, k, k.label());
+                }
             }
+        });
+        if ui.button(" ? ").on_hover_text(format!("How to set up and use the {} (opens the Help tab)", c.kind.label())).clicked() {
+            crate::help::request(ui.ctx(), &format!("widgets.md#{}", help_anchor(c.kind)));
         }
     });
     ui.end_row();
@@ -4770,22 +4963,12 @@ fn editor_fields(ui: &mut egui::Ui, c: &mut WidgetCfg) {
                     text_row(ui, "Month JSON path", &mut c.month_json_path, "optional, e.g. energy.month");
                 } else {
                     ui.label("");
-                    let note = match &c.month_base {
-                        Some(b) if b.exact => format!("Counting {} from {}.", b.month, fmt_num(b.value, c.decimals.max(1))),
-                        Some(b) => format!(
-                            "Counting {} from the first reading seen on {} ({}). The next months will be complete.",
-                            b.month,
-                            fmt_datetime(b.since),
-                            fmt_num(b.value, c.decimals.max(1))
-                        ),
-                        None => "The program remembers the total at the start of each month.".into(),
+                    let note = if meter_series(c).is_some() {
+                        "Worked out from the readings saved in the history database (History tab): the first month may be incomplete."
+                    } else {
+                        "Worked out from the day readings kept for this meter."
                     };
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(note).size(11.0).weak());
-                        if c.month_base.is_some() && ui.small_button("Restart this month's count now").clicked() {
-                            c.month_base = None;
-                        }
-                    });
+                    ui.label(RichText::new(note).size(11.0).weak());
                     ui.end_row();
                 }
             }
@@ -4966,18 +5149,21 @@ mod tests {
         let t = |y, m, d| chrono::Local.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap().timestamp() as f64;
         let mut st = WState::default();
         st.energy_reading(&c, 100.0, t(2026, 11, 20));
-        // First month: counted from the first reading seen.
-        assert_eq!(st.month_total(&c), Some(0.0));
-        assert!(!st.month_base.as_ref().unwrap().exact);
+        // First month: counted from the first day with a reading.
+        assert_eq!(st.month_total(&c, t(2026, 11, 20)), (Some(0.0), Some("2026-11-20".into())));
         st.energy_reading(&c, 101.0, t(2026, 11, 20) + 3600.0);
         assert_eq!(st.power, Some(1.0)); // 1 kWh in one hour = 1 kW
         st.energy_reading(&c, 150.0, t(2026, 11, 30));
-        assert_eq!(st.month_total(&c), Some(50.0));
-        // Next month starts where the last one ended.
+        assert_eq!(st.month_total(&c, t(2026, 11, 30)).0, Some(50.0));
+        // The next month is complete. Use between two readings counts for the
+        // day of the first: the night of the 30th went to November.
+        st.energy_reading(&c, 155.0, t(2026, 12, 1));
         st.energy_reading(&c, 160.0, t(2026, 12, 2));
-        let b = st.month_base.clone().unwrap();
-        assert!(b.exact && b.value == 150.0 && b.month.ends_with("-12"));
-        assert_eq!(st.month_total(&c), Some(10.0));
+        assert_eq!(st.month_total(&c, t(2026, 12, 2)), (Some(5.0), None));
+        st.energy_reading(&c, 161.5, t(2026, 12, 2) + 3600.0);
+        assert_eq!(st.month_total(&c, t(2026, 12, 2)), (Some(6.5), None));
+        // A month without readings shows nothing yet.
+        assert_eq!(st.month_total(&c, t(2027, 1, 5)), (Some(0.0), None));
         // A measured power field wins over the estimate.
         c.json_path = "total".into();
         c.power_json_path = "power".into();
@@ -4993,11 +5179,11 @@ mod tests {
         c.extra_fields.clear();
         c.json_path.clear();
         c.power_json_path.clear();
-        // After a restart the saved base is used.
-        c.month_base = Some(b);
-        let mut st2 = WState::default();
-        st2.energy_reading(&c, 170.0, t(2026, 12, 3));
-        assert_eq!(st2.month_total(&c), Some(20.0));
+        // Older settings with a month base still load, and it is not saved again.
+        let mut old: WidgetCfg = serde_json::from_str(r#"{"kind":"energy","month_base":{"month":"2026-12","value":3353.6}}"#).unwrap();
+        assert!(old.month_base.is_some());
+        old.title = "x".into();
+        assert!(!serde_json::to_string(&old).unwrap().contains("month_base"));
     }
 
     #[test]

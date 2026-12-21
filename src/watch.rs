@@ -287,20 +287,17 @@ impl Worker {
         if retain {
             return;
         }
-        let Some(rec) = history::recorder_for(&self.records, topic) else { return };
-        if rec.min_interval > 0.0 {
-            if let Some(last) = self.last_sample.get(topic) {
-                if ts - last < rec.min_interval {
-                    return;
-                }
+        for (name, field, rec) in history::recorders(&self.records, topic) {
+            if rec.min_interval > 0.0 && self.last_sample.get(&name).is_some_and(|last| ts - last < rec.min_interval) {
+                continue;
             }
+            let Some((num, text)) = history::sample_value(field, payload) else { continue };
+            if self.last_sample.len() > 50_000 {
+                self.last_sample.clear();
+            }
+            self.last_sample.insert(name.clone(), ts);
+            let _ = self.history.send(history::Req::Sample { topic: name, ts, num, text });
         }
-        let Some((num, text)) = history::sample_value(rec, payload) else { return };
-        if self.last_sample.len() > 50_000 {
-            self.last_sample.clear();
-        }
-        self.last_sample.insert(topic.to_string(), ts);
-        let _ = self.history.send(history::Req::Sample { topic: topic.to_string(), ts, num, text });
     }
 
     fn log(&self, ts: f64, rule: &str, topic: &str, event: &str, message: String) {

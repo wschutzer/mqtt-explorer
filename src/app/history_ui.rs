@@ -1,21 +1,41 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The History tab: what to record, the recorded topics, and a chart, table
-//! and CSV export of one topic over a chosen time span.
+//! The History tab: what to record, the recorded series, and a chart (or
+//! use per day / month), table and CSV export of one series over a chosen
+//! time span.
 
 use super::*;
 use crate::history::{self, Pending, Point, Series, TopicInfo};
+use crate::jsonview::JsonDoc;
+use std::collections::BTreeMap;
 
 const RANGES: [(&str, f64); 6] = [("1 hour", 3600.0), ("6 hours", 21600.0), ("24 hours", 86400.0), ("7 days", 7.0 * 86400.0), ("30 days", 30.0 * 86400.0), ("1 year", 365.0 * 86400.0)];
 /// The shown span is fetched again this often while it ends "now".
 const REFRESH_S: f64 = 15.0;
+/// Energy meters: readings are kept this long, at most one every this often.
+const METER_DAYS: u32 = 400;
+const METER_INTERVAL: f64 = 300.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Chart,
+    Days,
+    Months,
+}
+
+type Days = BTreeMap<String, (f64, f64)>;
 
 pub struct HistUi {
     pub topic: String,
     range: usize,
+    view: View,
     series: Option<Series>,
     pending: Option<Pending<Result<Series, String>>>,
     /// (topic, range) of the last request, and when it was made.
     asked: Option<(String, usize, f64)>,
+    /// Day readings of the shown series, for the use per day / month.
+    days: Option<(String, Days)>,
+    days_pending: Option<Pending<(String, Days)>>,
+    days_at: f64,
     topics: Vec<TopicInfo>,
     topics_pending: Option<Pending<Vec<TopicInfo>>>,
     topics_at: f64,
@@ -25,8 +45,18 @@ pub struct HistUi {
     size: u64,
     size_at: f64,
     busy: Option<Pending<String>>,
+    /// The value picked in the table, shown in the record viewer.
+    row: Option<(f64, JsonDoc)>,
+    /// JSON fields seen in the last message of a filter's topics: (when, paths).
+    field_cache: HashMap<String, (f64, Vec<String>)>,
     /// Charts waiting for their recorded values: widget id -> answer.
     pub charts: HashMap<u64, Pending<Vec<(String, Vec<(f64, f64)>)>>>,
+    /// Energy meters waiting for their day readings: widget id -> (old file
+    /// moved in, readings).
+    meters: HashMap<u64, Pending<(bool, Days)>>,
+    /// The chosen topic may be recorded only as fields: once the list is
+    /// read, show its first field instead.
+    find_field: bool,
 }
 
 impl Default for HistUi {
@@ -34,9 +64,13 @@ impl Default for HistUi {
         HistUi {
             topic: String::new(),
             range: 2,
+            view: View::Chart,
             series: None,
             pending: None,
             asked: None,
+            days: None,
+            days_pending: None,
+            days_at: f64::NEG_INFINITY,
             topics: Vec::new(),
             topics_pending: None,
             topics_at: f64::NEG_INFINITY,
@@ -46,14 +80,38 @@ impl Default for HistUi {
             size: 0,
             size_at: f64::NEG_INFINITY,
             busy: None,
+            row: None,
+            field_cache: HashMap::new(),
             charts: HashMap::new(),
+            meters: HashMap::new(),
+            find_field: false,
         }
     }
 }
 
+/// The recording list the recorder works from: the user's lines, then one
+/// per energy meter (its readings feed the day and month totals).
+pub(super) fn all_records(cfg: &Config) -> Vec<RecordCfg> {
+    let mut v = cfg.records.clone();
+    for w in cfg.dashboards.iter().flat_map(|d| d.widgets.iter()) {
+        if let Some(name) = dashboard::meter_series(w) {
+            let (topic, field) = history::split_series(&name);
+            v.push(RecordCfg {
+                filter: topic.to_string(),
+                fields: field.map(|f| vec![f.to_string()]).unwrap_or_default(),
+                keep_days: METER_DAYS,
+                min_interval: METER_INTERVAL,
+                meter: Some(if w.title.trim().is_empty() { "Energy meter".to_string() } else { w.title.trim().to_string() }),
+                ..Default::default()
+            });
+        }
+    }
+    v
+}
+
 impl App {
-    /// Charts set to start with recorded values: ask the database once, and
-    /// put the answer in front of the live points.
+    /// Charts set to start with recorded values, and energy meters: ask the
+    /// database once, and put the answer in front of the live values.
     pub(super) fn chart_prefill(&mut self) {
         let t = now();
         let mut asks = Vec::new();
@@ -64,14 +122,14 @@ impl App {
                 }
             }
         }
-        for (id, (filter, from)) in asks {
+        for (id, (pick, from)) in asks {
             let p = self.history.ask(move |c| {
-                let names: Vec<String> = history::topics(c).unwrap_or_default().into_iter().map(|t| t.name).filter(|n| topic_matches(&filter, n)).take(20).collect();
+                let names: Vec<(String, String)> = history::topics(c).unwrap_or_default().into_iter().filter_map(|t| pick(&t.name).map(|l| (t.name, l))).take(20).collect();
                 names
                     .into_iter()
-                    .filter_map(|n| {
+                    .filter_map(|(n, label)| {
                         let s = history::series(c, &n, from, t, dashboard::DB_POINTS).ok()?;
-                        Some((n, s.points.iter().map(|q| (q.t, q.avg)).collect()))
+                        Some((label, s.points.iter().map(|q| (q.t, q.avg)).collect()))
                     })
                     .collect()
             });
@@ -84,6 +142,37 @@ impl App {
             let cfg = all_widgets(&self.cfg.dashboards, &self.popups).find(|w| w.id == id).cloned();
             if let (Some(cfg), Some(st)) = (cfg, self.states.get_mut(&id)) {
                 dashboard::db_fill(&cfg, st, data);
+            }
+        }
+        // Energy meters: move an old file of day readings into the database
+        // (once), then read the days back.
+        let mut meters = Vec::new();
+        for w in self.cfg.dashboards.iter().flat_map(|d| d.widgets.iter()) {
+            let Some(name) = dashboard::meter_series(w) else { continue };
+            let st = self.states.entry(w.id).or_default();
+            if !st.energy_db_asked {
+                st.energy_db_asked = true;
+                dashboard::ensure_history(w, st);
+                meters.push((w.id, name, st.energy_days.clone()));
+            }
+        }
+        for (id, name, old) in meters {
+            let from = t - 800.0 * 86400.0;
+            let p = self.history.ask(move |c| {
+                let moved = history::import_days(c, &name, &old).is_ok() && !old.is_empty();
+                (moved, history::day_ends(c, &name, from).unwrap_or_default())
+            });
+            self.hist_ui.meters.insert(id, p);
+        }
+        let done: Vec<u64> = self.hist_ui.meters.keys().copied().collect();
+        for id in done {
+            let Some((moved, days)) = self.hist_ui.meters.get(&id).and_then(|p| p.take()) else { continue };
+            self.hist_ui.meters.remove(&id);
+            if moved {
+                dashboard::retire_energy_file(id);
+            }
+            if let Some(st) = self.states.get_mut(&id) {
+                dashboard::merge_energy_days(st, days);
             }
         }
     }
@@ -99,10 +188,59 @@ impl App {
         }
     }
 
+    /// Record one JSON field of `topic`: added to the line for that topic
+    /// which already records fields, or a new line.
+    pub(super) fn record_field(&mut self, topic: &str, field: &str) {
+        match self.cfg.records.iter_mut().find(|r| r.filter.trim() == topic && !r.fields.iter().all(|f| f.trim().is_empty())) {
+            Some(r) => {
+                if !r.fields.iter().any(|f| f.trim() == field) {
+                    r.fields.push(field.to_string());
+                }
+                r.enabled = true;
+            }
+            None => self.cfg.records.push(RecordCfg { filter: topic.to_string(), fields: vec![field.to_string()], ..Default::default() }),
+        }
+        self.info = format!("Recording {} \u{2013} see the History tab", history::series_label(&history::series_name(topic, field)));
+    }
+
     pub(super) fn show_history_of(&mut self, topic: &str) {
         self.hist_ui.topic = topic.to_string();
         self.hist_ui.asked = None;
+        self.hist_ui.row = None;
+        self.hist_ui.days = None;
+        // A topic recorded only as fields: show its first field.
+        self.hist_ui.topics_at = f64::NEG_INFINITY;
+        self.hist_ui.find_field = true;
         self.tab = Tab::History;
+    }
+
+    /// JSON fields of the newest message on a topic the filter covers.
+    fn fields_seen(&mut self, filter: &str) -> Vec<String> {
+        let t = now();
+        if let Some((at, v)) = self.hist_ui.field_cache.get(filter) {
+            if t - at < 5.0 {
+                return v.clone();
+            }
+        }
+        let f = filter.trim();
+        let mut found = Vec::new();
+        if valid_filter(f) {
+            let newest = self
+                .tree
+                .nodes
+                .iter()
+                .chain(&self.others.nodes)
+                .filter(|n| n.count > 0 && topic_matches(f, &n.path))
+                .filter_map(|n| n.history.back())
+                .max_by(|a, b| a.ts.total_cmp(&b.ts));
+            if let Some(m) = newest {
+                if let Some(v) = JsonDoc::new(decode_payload(&m.payload)).value {
+                    found = crate::jsonview::leaf_paths(&v, 80);
+                }
+            }
+        }
+        self.hist_ui.field_cache.insert(filter.to_string(), (t, found.clone()));
+        found
     }
 
     pub(super) fn history_tab(&mut self, ui: &mut egui::Ui) {
@@ -112,6 +250,11 @@ impl App {
             if let Some(v) = p.take() {
                 h.topics = v;
                 h.topics_pending = None;
+                if std::mem::take(&mut h.find_field) && !h.topics.iter().any(|t| t.name == h.topic) {
+                    if let Some(t) = h.topics.iter().find(|t| history::split_series(&t.name).0 == h.topic) {
+                        h.topic = t.name.clone();
+                    }
+                }
                 if h.topic.is_empty() {
                     if let Some(first) = h.topics.first() {
                         h.topic = first.name.clone();
@@ -133,52 +276,51 @@ impl App {
                 h.busy = None;
                 h.topics_at = f64::NEG_INFINITY;
                 h.asked = None;
+                h.days_at = f64::NEG_INFINITY;
             }
         }
         ui.ctx().request_repaint_after(Duration::from_secs(5));
 
-        egui::SidePanel::left("history-side").resizable(true).default_width(340.0).width_range(240.0..=560.0).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("history-side").auto_shrink([false; 2]).show(ui, |ui| self.recording_list(ui));
-        });
+        let width = ui.available_width();
+        egui::SidePanel::left("history-side")
+            .resizable(true)
+            .default_width(340.0)
+            .width_range(240.0..=(width * 0.6).max(260.0))
+            .show_inside(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("history-side").auto_shrink([false; 2]).show(ui, |ui| self.recording_list(ui));
+            });
         egui::CentralPanel::default().show_inside(ui, |ui| self.history_view(ui));
         self.history_dialogs(ui.ctx());
     }
 
     fn recording_list(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        ui.heading("Recording");
-        ui.label(RichText::new("Topics or filters (+, #) saved to the history database. Retained messages, which the broker sends again on every connection, are not recorded.").weak().small());
+        ui.horizontal(|ui| {
+            ui.heading("Recording");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("?").on_hover_text("Help on the history").clicked() {
+                    crate::help::request(ui.ctx(), "history.md");
+                }
+            });
+        });
+        ui.label(RichText::new("Topics or filters (+, #) saved to the history database, whole or only some JSON fields. Retained messages, which the broker sends again on every connection, are not recorded.").weak().small());
         ui.add_space(4.0);
         let mut remove = None;
+        let seen: Vec<Vec<String>> = (0..self.cfg.records.len()).map(|i| self.cfg.records[i].filter.clone()).collect::<Vec<_>>().iter().map(|f| self.fields_seen(f)).collect();
         for (i, r) in self.cfg.records.iter_mut().enumerate() {
+            // Right to left: the text field takes what is left, so the row
+            // never pushes the panel wider.
             ui.horizontal(|ui| {
                 ui.checkbox(&mut r.enabled, "").on_hover_text("Recording on");
-                if ui.small_button("\u{2716}").on_hover_text("Stop recording this (what was recorded stays)").clicked() {
-                    remove = Some(i);
-                }
-                ui.add(TextEdit::singleline(&mut r.filter).desired_width(ui.available_width()).hint_text("topic or filter"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("\u{2716}").on_hover_text("Stop recording this (what was recorded stays)").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.add(TextEdit::singleline(&mut r.filter).desired_width(ui.available_width()).hint_text("topic or filter"));
+                });
             });
             egui::CollapsingHeader::new(RichText::new(record_summary(r)).weak().small()).id_salt(("rec-opts", i)).show(ui, |ui| {
-                egui::Grid::new(("rec-grid", i)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                    ui.label("JSON field");
-                    ui.add(TextEdit::singleline(&mut r.json_path).hint_text("optional").desired_width(150.0));
-                    ui.end_row();
-                    ui.label("Keep");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut r.keep_days).range(0..=36500).suffix(" days"));
-                        ui.label(RichText::new("0 = forever").weak().small());
-                    });
-                    ui.end_row();
-                    ui.label("Save at most");
-                    ui.horizontal(|ui| {
-                        ui.label("one value every");
-                        ui.add(egui::DragValue::new(&mut r.min_interval).range(0.0..=86400.0).speed(1.0).suffix(" s"));
-                    });
-                    ui.end_row();
-                });
-                if !r.filter.trim().is_empty() && !valid_filter(r.filter.trim()) {
-                    ui.label(RichText::new("\u{26a0} Not a valid topic or filter").color(ui.visuals().warn_fg_color));
-                }
+                record_options(ui, i, r, &seen[i]);
             });
         }
         if let Some(i) = remove {
@@ -186,17 +328,37 @@ impl App {
         }
         ui.horizontal(|ui| {
             let h = &mut self.hist_ui;
-            let resp = ui.add(TextEdit::singleline(&mut h.new_filter).hint_text("home/+/temperature").desired_width(ui.available_width() - 50.0));
-            let add = ui.button("Add").clicked() || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-            let f = h.new_filter.trim().to_string();
-            if add && valid_filter(&f) && !self.cfg.records.iter().any(|r| r.filter.trim() == f) {
-                self.cfg.records.push(RecordCfg { filter: f, ..Default::default() });
-                self.hist_ui.new_filter.clear();
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let clicked = ui.button("Add").clicked();
+                let resp = ui.add(TextEdit::singleline(&mut h.new_filter).hint_text("home/+/temperature").desired_width(ui.available_width()));
+                let add = clicked || (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                let f = h.new_filter.trim().to_string();
+                if add && valid_filter(&f) && !self.cfg.records.iter().any(|r| r.filter.trim() == f) {
+                    self.cfg.records.push(RecordCfg { filter: f, ..Default::default() });
+                    h.new_filter.clear();
+                }
+            });
         });
+        let meters: Vec<RecordCfg> = all_records(&self.cfg).into_iter().filter(|r| r.meter.is_some()).collect();
+        if !meters.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Energy meters, recorded for their day and month totals").strong().small());
+            for m in &meters {
+                let name = history::series_name(m.filter.trim(), m.fields.first().map_or("", |f| f.as_str()));
+                ui.horizontal(|ui| {
+                    ui.label("\u{26a1}");
+                    ui.add(egui::Label::new(RichText::new(history::series_label(&name)).monospace().small()).truncate()).on_hover_text(format!(
+                        "{}: one reading every {} minutes at most, kept {} days",
+                        m.meter.as_deref().unwrap_or(""),
+                        METER_INTERVAL / 60.0,
+                        METER_DAYS
+                    ));
+                });
+            }
+        }
 
         ui.add_space(14.0);
-        ui.heading("Recorded topics");
+        ui.heading("Recorded");
         let h = &mut self.hist_ui;
         if let Some(e) = self.history.error.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
@@ -206,9 +368,14 @@ impl App {
         }
         for ti in &h.topics {
             let selected = h.topic == ti.name;
-            if ui.add(egui::Button::selectable(selected, &ti.name).truncate()).on_hover_text(format!("Last value saved {}", fmt_datetime(ti.last))).clicked() {
+            let meter = meters.iter().any(|m| history::recorders(std::slice::from_ref(m), history::split_series(&ti.name).0).iter().any(|r| r.0 == ti.name));
+            let label = format!("{}{}", if meter { "\u{26a1} " } else { "" }, history::series_label(&ti.name));
+            if ui.add(egui::Button::selectable(selected, label).truncate()).on_hover_text(format!("Last value saved {}", fmt_datetime(ti.last))).clicked() {
                 h.topic = ti.name.clone();
                 h.asked = None;
+                h.row = None;
+                h.days = None;
+                h.view = if meter { View::Days } else { View::Chart };
             }
             ui.label(RichText::new(format!("    {} values since {}", ti.count, fmt_local(ti.first, "%Y-%m-%d"))).weak().small());
         }
@@ -228,6 +395,7 @@ impl App {
                 h.topics_at = f64::NEG_INFINITY;
                 h.asked = None;
                 h.size_at = f64::NEG_INFINITY;
+                h.days_at = f64::NEG_INFINITY;
             }
         });
         if !h.note.is_empty() {
@@ -237,16 +405,17 @@ impl App {
 
     fn history_view(&mut self, ui: &mut egui::Ui) {
         let t = now();
+        let all = all_records(&self.cfg);
         let h = &mut self.hist_ui;
         if h.topic.is_empty() {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No topic chosen").size(16.0));
+                ui.label(RichText::new("Nothing chosen").size(16.0));
                 ui.label(RichText::new("Add topics to the recording list on the left, or select a topic in the Explorer and press \u{201c}Record history\u{201d}.").weak());
             });
             return;
         }
-        // Fetch the span when the topic or range changes, and regularly while it ends now.
+        // Fetch the span when the series or range changes, and regularly while it ends now.
         if let Some(p) = &h.pending {
             if let Some(res) = p.take() {
                 h.pending = None;
@@ -266,22 +435,46 @@ impl App {
             h.asked = Some((topic.clone(), h.range, t));
             h.pending = Some(self.history.ask(move |c| history::series(c, &topic, t - span, t, buckets).map_err(|e| e.to_string())));
         }
-        let recorded = crate::history::recorder_for(&self.cfg.records, &h.topic).is_some();
+        if let Some(p) = &h.days_pending {
+            if let Some(d) = p.take() {
+                h.days = Some(d);
+                h.days_pending = None;
+            }
+        }
+        let days_stale = h.days.as_ref().is_none_or(|(n, _)| *n != h.topic) || t - h.days_at > REFRESH_S * 4.0;
+        if h.view != View::Chart && days_stale && h.days_pending.is_none() {
+            h.days_at = t;
+            let name = h.topic.clone();
+            h.days_pending = Some(self.history.ask(move |c| {
+                let d = history::day_ends(c, &name, t - 400.0 * 86400.0).unwrap_or_default();
+                (name, d)
+            }));
+        }
+        let (topic, _) = history::split_series(&h.topic);
+        let recorded = history::recorders(&all, topic).iter().any(|r| r.0 == h.topic);
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&h.topic).size(16.0).strong());
+            ui.add(egui::Label::new(RichText::new(history::series_label(&h.topic)).size(16.0).strong()).truncate());
             if !recorded {
                 ui.label(RichText::new("(not being recorded now)").weak());
             }
         });
-        ui.horizontal(|ui| {
-            for (i, (name, _)) in RANGES.iter().enumerate() {
-                if ui.selectable_label(h.range == i, *name).clicked() {
-                    h.range = i;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut h.view, View::Chart, "Values");
+            ui.selectable_value(&mut h.view, View::Days, "Use per day").on_hover_text("For counters (energy, water, gas \u{2026}): how much each day added");
+            ui.selectable_value(&mut h.view, View::Months, "Use per month");
+            ui.separator();
+            if h.view == View::Chart {
+                for (i, (name, _)) in RANGES.iter().enumerate() {
+                    if ui.selectable_label(h.range == i, *name).clicked() {
+                        h.range = i;
+                    }
                 }
             }
+        });
+        ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Delete\u{2026}").on_hover_text("Delete everything recorded for this topic").clicked() {
+                if ui.button("Delete\u{2026}").on_hover_text("Delete everything recorded for this series").clicked() {
                     h.confirm_delete = Some(h.topic.clone());
                 }
                 let can = h.series.as_ref().is_some_and(|s| s.count > 0) && h.busy.is_none();
@@ -296,12 +489,16 @@ impl App {
                         }
                     }));
                 }
+                if !h.note.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&h.note).weak()).truncate());
+                }
             });
         });
-        if !h.note.is_empty() {
-            ui.label(RichText::new(&h.note).weak());
-        }
         ui.separator();
+        if h.view != View::Chart {
+            use_bars(ui, h, t);
+            return;
+        }
         let Some(s) = h.series.as_ref().filter(|s| s.topic == h.topic) else {
             ui.label(RichText::new("Reading\u{2026}").weak());
             return;
@@ -316,21 +513,77 @@ impl App {
         };
         ui.label(stats);
         if s.numeric > 0 {
-            let h_chart = (ui.available_height() * 0.6).clamp(140.0, 420.0);
+            let h_chart = (ui.available_height() * 0.5).clamp(120.0, 420.0);
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h_chart), Sense::hover());
             draw_chart(ui, rect, &resp, s);
             ui.add_space(6.0);
         }
-        ui.strong(if s.latest.len() < s.count as usize { format!("Newest {} values", s.latest.len()) } else { "Values".to_string() });
-        egui::ScrollArea::vertical().id_salt("history-rows").auto_shrink([false; 2]).show(ui, |ui| {
-            egui::Grid::new("history-rows-grid").num_columns(2).spacing([16.0, 2.0]).striped(true).show(ui, |ui| {
-                for (ts, v) in &s.latest {
-                    ui.label(RichText::new(fmt_datetime(*ts)).monospace().weak());
-                    ui.add(egui::Label::new(RichText::new(v).monospace()).truncate());
-                    ui.end_row();
-                }
+        // The value picked in the table, in the record viewer (resizable).
+        let mut copied = None;
+        let mut close = false;
+        if let Some((ts, doc)) = &h.row {
+            egui::TopBottomPanel::bottom("history-record").resizable(true).default_height(220.0).height_range(80.0..=ui.available_height().max(100.0)).show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(format!("Value of {}", fmt_datetime(*ts)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("\u{2716}").on_hover_text("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                egui::ScrollArea::vertical().id_salt("history-record").auto_shrink([false; 2]).show(ui, |ui| {
+                    copied = crate::jsonview::show(ui, "history-record", doc);
+                });
             });
+        }
+        let title = if s.latest.len() < s.count as usize { format!("Newest {} values", s.latest.len()) } else { "Values".to_string() };
+        ui.horizontal(|ui| {
+            ui.strong(title);
+            ui.label(RichText::new("\u{2013} click one to see it whole; drag the line between the headings to resize").weak().small());
         });
+        let mut picked = None;
+        let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
+        egui_extras::TableBuilder::new(ui)
+            .id_salt("history-rows")
+            .striped(true)
+            .resizable(true)
+            .sense(Sense::click())
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(egui_extras::Column::initial(190.0).at_least(60.0).clip(true))
+            .column(egui_extras::Column::remainder().at_least(60.0).clip(true))
+            .auto_shrink([false; 2])
+            .header(row_h, |mut hd| {
+                hd.col(|ui| {
+                    ui.strong("Time");
+                });
+                hd.col(|ui| {
+                    ui.strong("Value");
+                });
+            })
+            .body(|body| {
+                body.rows(row_h, s.latest.len(), |mut row| {
+                    let (ts, v) = &s.latest[row.index()];
+                    row.set_selected(h.row.as_ref().is_some_and(|r| r.0 == *ts));
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(RichText::new(fmt_datetime(*ts)).monospace().weak()).selectable(false));
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(RichText::new(v).monospace()).truncate().selectable(false));
+                    });
+                    if row.response().clicked() {
+                        picked = Some((*ts, v.clone()));
+                    }
+                });
+            });
+        if let Some((ts, v)) = picked {
+            h.row = Some((ts, JsonDoc::new(v)));
+        }
+        if close {
+            h.row = None;
+        }
+        if let Some(n) = copied {
+            h.note = n;
+        }
     }
 
     fn history_dialogs(&mut self, ctx: &egui::Context) {
@@ -338,16 +591,18 @@ impl App {
         let mut keep_open = true;
         let mut done = false;
         egui::Window::new("Delete history").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut keep_open).show(ctx, |ui| {
-            ui.label(format!("Delete everything recorded for {topic}?"));
+            ui.label(format!("Delete everything recorded for {}?", history::series_label(&topic)));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Delete").clicked() {
                     let t = topic.clone();
                     self.hist_ui.busy = Some(self.history.ask(move |c| match history::delete_topic(c, &t) {
-                        Ok(n) => format!("Deleted {n} values of {t}"),
+                        Ok(n) => format!("Deleted {n} values of {}", history::series_label(&t)),
                         Err(e) => format!("Could not delete: {e}"),
                     }));
                     self.hist_ui.series = None;
+                    self.hist_ui.days = None;
+                    self.hist_ui.row = None;
                     self.hist_ui.topic.clear();
                     done = true;
                 }
@@ -362,13 +617,171 @@ impl App {
     }
 }
 
+/// A recording line's settings: fields, retention, rate.
+fn record_options(ui: &mut egui::Ui, i: usize, r: &mut RecordCfg, seen: &[String]) {
+    ui.label(RichText::new("JSON fields").strong());
+    ui.label(RichText::new("None: the whole payload is saved. Each field is saved as a series of its own.").weak().small());
+    let mut drop = None;
+    for (j, f) in r.fields.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("\u{2716}").on_hover_text("Don't record this field").clicked() {
+                    drop = Some(j);
+                }
+                ui.add(TextEdit::singleline(f).hint_text("e.g. temp or sensor.values[0]").desired_width(ui.available_width()));
+            });
+        });
+    }
+    if let Some(j) = drop {
+        r.fields.remove(j);
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("+ Field").clicked() {
+            r.fields.push(String::new());
+        }
+        if !seen.is_empty() {
+            ui.menu_button("Pick from the last message \u{25be}", |ui| {
+                ui.set_max_height(320.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for p in seen {
+                        let mut on = r.fields.iter().any(|f| f.trim() == p);
+                        if ui.checkbox(&mut on, RichText::new(p).monospace()).changed() {
+                            if on {
+                                r.fields.retain(|f| !f.trim().is_empty());
+                                r.fields.push(p.clone());
+                            } else {
+                                r.fields.retain(|f| f.trim() != p);
+                            }
+                        }
+                    }
+                });
+            });
+        }
+    });
+    ui.add_space(4.0);
+    egui::Grid::new(("rec-grid", i)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+        ui.label("Keep");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut r.keep_days).range(0..=36500).suffix(" days"));
+            ui.label(RichText::new("0 = forever").weak().small());
+        });
+        ui.end_row();
+        ui.label("Save at most");
+        ui.horizontal(|ui| {
+            ui.label("one value every");
+            ui.add(egui::DragValue::new(&mut r.min_interval).range(0.0..=86400.0).speed(1.0).suffix(" s"));
+        });
+        ui.end_row();
+    });
+    if !r.filter.trim().is_empty() && !valid_filter(r.filter.trim()) {
+        ui.label(RichText::new("\u{26a0} Not a valid topic or filter").color(ui.visuals().warn_fg_color));
+    }
+}
+
+/// Use per day or per month, as bars, from the day readings of a counter.
+fn use_bars(ui: &mut egui::Ui, h: &mut HistUi, t: f64) {
+    let Some((_, days)) = h.days.as_ref().filter(|(n, _)| *n == h.topic) else {
+        ui.label(RichText::new("Reading\u{2026}").weak());
+        return;
+    };
+    if days.is_empty() {
+        ui.label(RichText::new("No numbers recorded.").weak());
+        return;
+    }
+    let months = h.view == View::Months;
+    let mut data = if months { dashboard::monthly_use(days) } else { dashboard::daily_use(days) };
+    let keep = if months { 13 } else { 31 };
+    let skip = data.len().saturating_sub(keep);
+    data.drain(..skip);
+    let total: f64 = data.iter().map(|d| d.1).sum();
+    let (cur, cur_label) = if months { (fmt_local(t, "%Y-%m"), "this month") } else { (fmt_local(t, "%Y-%m-%d"), "today") };
+    let now_v = data.iter().find(|d| d.0 == cur).map_or(0.0, |d| d.1);
+    let n = data.iter().filter(|d| d.0 != cur).count().max(1);
+    let avg = (total - now_v) / n as f64;
+    ui.label(format!(
+        "{} so far {}   average {} per {}   total shown {}",
+        cur_label,
+        fmt_num(round3(now_v), -1),
+        fmt_num(round3(avg), -1),
+        if months { "month" } else { "day" },
+        fmt_num(round3(total), -1)
+    ));
+    ui.label(RichText::new("Worked out from the first and last reading of each day; a counter that was reset counts from its new value.").weak().small());
+    let h_chart = (ui.available_height() - 10.0).clamp(140.0, 460.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h_chart), Sense::hover());
+    let vis = ui.visuals();
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 4.0, vis.extreme_bg_color);
+    let font = FontId::proportional(10.5);
+    let weak = vis.weak_text_color();
+    let accent = vis.hyperlink_color;
+    let hi = data.iter().map(|d| d.1).fold(0.0f64, f64::max).max(1e-9);
+    let step = nice_step(hi, 4.0);
+    let top = (hi / step).ceil() * step;
+    let label_w = p.layout_no_wrap(fmt_num(top, -1), font.clone(), weak).size().x + 10.0;
+    let plot = Rect::from_min_max(rect.min + vec2(label_w, 10.0), rect.max - vec2(8.0, 22.0));
+    if plot.width() < 40.0 || plot.height() < 30.0 || data.is_empty() {
+        return;
+    }
+    let y_of = |v: f64| plot.bottom() - (v / top) as f32 * plot.height();
+    let grid = Stroke::new(1.0_f32, vis.faint_bg_color.gamma_multiply(1.6));
+    let mut v = 0.0;
+    while v <= top + step * 0.01 {
+        p.line_segment([pos2(plot.left(), y_of(v)), pos2(plot.right(), y_of(v))], grid);
+        p.text(pos2(plot.left() - 6.0, y_of(v)), Align2::RIGHT_CENTER, fmt_num((v / step).round() * step, -1), font.clone(), weak);
+        v += step;
+    }
+    let slot = plot.width() / data.len() as f32;
+    let every = ((40.0 / slot).ceil() as usize).max(1);
+    let hover = resp.hover_pos();
+    for (i, (k, v)) in data.iter().enumerate() {
+        let x0 = plot.left() + i as f32 * slot;
+        let bar = Rect::from_min_max(pos2(x0 + slot * 0.15, y_of(*v)), pos2(x0 + slot * 0.85, plot.bottom()));
+        let hot = hover.is_some_and(|m| m.x >= x0 && m.x < x0 + slot && plot.expand(4.0).contains(m));
+        let fill = if *k == cur { accent.gamma_multiply(0.55) } else { accent };
+        p.rect_filled(bar, 2.0, if hot { vis.strong_text_color() } else { fill });
+        if i % every == 0 || i + 1 == data.len() {
+            let label = if months { month_label(k) } else { k.get(8..).unwrap_or(k).trim_start_matches('0').to_string() };
+            p.text(pos2(x0 + slot * 0.5, plot.bottom() + 3.0), Align2::CENTER_TOP, label, font.clone(), weak);
+        }
+        if hot {
+            let text = format!("{}  {}{}", k, fmt_num(round3(*v), -1), if *k == cur { " (so far)" } else { "" });
+            let g = p.layout_no_wrap(text, font.clone(), vis.strong_text_color());
+            let mut at = pos2(x0 + slot * 0.5 - g.size().x / 2.0, plot.top());
+            at.x = at.x.clamp(plot.left(), plot.right() - g.size().x);
+            let bg = Rect::from_min_size(at - vec2(4.0, 2.0), g.size() + vec2(8.0, 4.0));
+            p.rect_filled(bg, 3.0, vis.window_fill.gamma_multiply(0.95));
+            p.galley(at, g, vis.strong_text_color());
+        }
+    }
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// "2026-12" -> "Dec" (with the year for January).
+fn month_label(k: &str) -> String {
+    const NAMES: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let m: usize = k.get(5..7).and_then(|m| m.parse().ok()).unwrap_or(1);
+    let name = NAMES[(m.clamp(1, 12)) - 1];
+    if m == 1 {
+        format!("{name} {}", k.get(2..4).unwrap_or(""))
+    } else {
+        name.to_string()
+    }
+}
+
 fn record_summary(r: &RecordCfg) -> String {
     let mut s = if r.keep_days == 0 { "kept forever".to_string() } else { format!("kept {} days", r.keep_days) };
     if r.min_interval > 0.0 {
         s.push_str(&format!(", every {} s at most", fmt_num(r.min_interval, -1)));
     }
-    if !r.json_path.trim().is_empty() {
-        s.push_str(&format!(", field {}", r.json_path.trim()));
+    let fields: Vec<&str> = r.fields.iter().map(|f| f.trim()).filter(|f| !f.is_empty()).collect();
+    match fields.len() {
+        0 => {}
+        1 => s.push_str(&format!(", field {}", fields[0])),
+        n => s.push_str(&format!(", {n} fields")),
     }
     s
 }
