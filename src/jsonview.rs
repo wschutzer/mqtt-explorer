@@ -43,6 +43,7 @@ struct ViewState {
 pub type Copied = Option<String>;
 
 /// Show `doc`. Returns a note when something was copied ("Value copied").
+#[cfg(test)]
 pub fn show(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, doc: &JsonDoc) -> Copied {
     show_with(ui, id_salt, doc, |_, _| {})
 }
@@ -89,33 +90,15 @@ pub fn show_with(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, doc: &JsonDoc
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 1.0;
-                let mut cx = Cx { id, st: &mut st, note: &mut note };
+                let mut cx = Cx { id, st: &mut st, note: &mut note, extra: &mut extra };
                 cx.node(ui, None, "", v, 0);
             });
-            if let Some(p) = st.selected.clone() {
-                let shown = if p.is_empty() { "(the whole record)".to_string() } else { p.clone() };
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Field").weak());
-                    ui.label(RichText::new(&shown).monospace().strong());
-                    if !p.is_empty() && ui.small_button("Copy path").on_hover_text("For a widget's or rule's \u{201c}JSON field\u{201d}").clicked() {
-                        ui.ctx().copy_text(p.clone());
-                        note = Some(format!("Path {p} copied"));
-                    }
-                    if let Some(val) = lookup(v, &p) {
-                        if ui.small_button("Copy value").clicked() {
-                            ui.ctx().copy_text(value_text(val));
-                            note = Some("Value copied".to_string());
-                        }
-                    }
-                    if !p.is_empty() {
-                        extra(ui, &p);
-                    }
-                });
-            }
         }
     }
     // Expand/Collapse all act once.
     st.open_all = None;
+    #[cfg(test)]
+    tests::SELECTED.with(|s| *s.borrow_mut() = st.selected.clone());
     ui.data_mut(|d| d.insert_temp(id, st));
     note
 }
@@ -124,6 +107,7 @@ struct Cx<'a> {
     id: egui::Id,
     st: &'a mut ViewState,
     note: &'a mut Option<String>,
+    extra: &'a mut dyn FnMut(&mut egui::Ui, &str),
 }
 
 impl Cx<'_> {
@@ -165,30 +149,93 @@ impl Cx<'_> {
             let r = ui.add(egui::Label::new(RichText::new(head).monospace().strong().color(if selected { ui.visuals().selection.stroke.color } else { ui.visuals().strong_text_color() })).sense(egui::Sense::click()));
             self.row_menu(&r, path, v);
         });
-        header.body(|ui| body(self, ui));
+        // The selected branch's buttons go right under its heading.
+        let sel = self.st.selected.as_deref() == Some(path);
+        let (_, _, opened) = header.body(|ui| {
+            if sel {
+                self.actions(ui, path, v);
+            }
+            body(self, ui)
+        });
+        if sel && opened.is_none() {
+            self.actions(ui, path, v);
+        }
     }
 
+    /// One widget for the whole line, drawn here: a click anywhere on its
+    /// text selects it (separate labels would take the click for text
+    /// selection, leaving only the gaps clickable).
     fn leaf(&mut self, ui: &mut egui::Ui, key: Option<&str>, path: &str, v: &Value) {
+        use egui::text::{LayoutJob, TextFormat};
         let selected = self.st.selected.as_deref() == Some(path);
-        let r = ui
-            .horizontal(|ui| {
-                // Line up with the branches' text (after their arrow).
-                ui.add_space(ui.spacing().indent);
-                if let Some(k) = key {
-                    ui.label(RichText::new(k).monospace().color(if selected { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() }));
-                    ui.label(RichText::new(":").monospace().weak());
-                }
-                ui.add(egui::Label::new(RichText::new(leaf_text(v)).monospace().color(leaf_color(ui, v))).wrap())
-            })
-            .response
-            .interact(egui::Sense::click());
+        let vis = ui.visuals().clone();
+        let mono = egui::TextStyle::Monospace.resolve(ui.style());
+        // Line up with the branches' text (after their arrow).
+        let indent = ui.spacing().indent;
+        let width = ui.available_width().max(indent + 40.0);
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = width - indent;
+        if let Some(k) = key {
+            let kc = if selected { vis.selection.stroke.color } else { vis.text_color() };
+            job.append(k, 0.0, TextFormat::simple(mono.clone(), kc));
+            job.append(": ", 0.0, TextFormat::simple(mono.clone(), vis.weak_text_color()));
+        }
+        job.append(&leaf_text(v), 0.0, TextFormat::simple(mono, leaf_color(ui, v)));
+        let galley = ui.fonts(|f| f.layout_job(job));
+        let (rect, r) = ui.allocate_exact_size(egui::vec2(width, galley.size().y), egui::Sense::click());
+        if ui.is_rect_visible(rect) {
+            if selected {
+                ui.painter().rect_filled(rect, 2.0, vis.selection.bg_fill.gamma_multiply(0.35));
+            } else if r.hovered() {
+                ui.painter().rect_filled(rect, 2.0, vis.widgets.hovered.weak_bg_fill);
+            }
+            ui.painter().galley(rect.min + egui::vec2(indent, 0.0), galley, vis.text_color());
+        }
+        #[cfg(test)]
+        tests::RECTS.with(|r| r.borrow_mut().push((path.to_string(), rect.min.x + indent, rect.center().y)));
         self.row_menu(&r, path, v);
+        if self.st.selected.as_deref() == Some(path) {
+            self.actions(ui, path, v);
+        }
+    }
+
+    /// The selected field's buttons, right under it: copy its path or value,
+    /// and what the caller adds (record it, plot it, an alert …).
+    fn actions(&mut self, ui: &mut egui::Ui, path: &str, v: &Value) {
+        let frame = egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(egui::Margin::symmetric(6, 3)).corner_radius(3.0);
+        #[cfg(test)]
+        tests::RECTS.with(|r| r.borrow_mut().push((format!("buttons:{path}"), 0.0, ui.cursor().top())));
+        ui.horizontal(|ui| {
+            ui.add_space(ui.spacing().indent);
+            frame.show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    if path.is_empty() {
+                        ui.label(RichText::new("the whole record").weak().small());
+                    } else {
+                        ui.label(RichText::new(path).monospace().small().weak());
+                        if ui.small_button("Copy path").on_hover_text("For a widget's or rule's \u{201c}JSON field\u{201d}").clicked() {
+                            ui.ctx().copy_text(path.to_string());
+                            *self.note = Some(format!("Path {path} copied"));
+                        }
+                    }
+                    if ui.small_button("Copy value").clicked() {
+                        ui.ctx().copy_text(value_text(v));
+                        *self.note = Some("Value copied".to_string());
+                    }
+                    if !path.is_empty() {
+                        (self.extra)(ui, path);
+                    }
+                });
+            });
+        });
     }
 
     /// Click: select the field. Right-click: copy menu.
     fn row_menu(&mut self, r: &egui::Response, path: &str, v: &Value) {
         if r.clicked() {
-            self.st.selected = Some(path.to_string());
+            // A second click closes its buttons.
+            self.st.selected = if self.st.selected.as_deref() == Some(path) { None } else { Some(path.to_string()) };
         }
         let r = r.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
         r.context_menu(|ui| {
@@ -304,6 +351,13 @@ pub fn leaf_paths(v: &Value, max: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Where each leaf was drawn: (path, x of its text, middle y).
+        pub(super) static RECTS: RefCell<Vec<(String, f32, f32)>> = const { RefCell::new(Vec::new()) };
+        pub(super) static SELECTED: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
     use super::*;
 
     #[test]
@@ -318,6 +372,105 @@ mod tests {
         let d = JsonDoc::new("not json".into());
         assert!(d.value.is_none() && d.pretty() == "not json");
         assert!(JsonDoc::new(text.into()).pretty().contains("\n"));
+    }
+
+    #[test]
+    fn click_on_the_text_selects() {
+        let doc = JsonDoc::new(r#"{"a": {"n": 5, "list": [1, {"x": "hi"}]}, "b": "some text", "c": 2}"#.into());
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<egui::Event>| {
+            RECTS.with(|r| r.borrow_mut().clear());
+            let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show(ui, "t", &doc);
+                });
+            });
+        };
+        frame(vec![]);
+        frame(vec![]);
+        for target in ["b", "c", "a.n"] {
+            let (_, x, y) = RECTS.with(|r| r.borrow().iter().find(|(p, ..)| p == target).cloned()).expect(target);
+            // On the text itself: a few characters in.
+            let pos = egui::pos2(x + 12.0, y);
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(vec![button(true)]);
+            frame(vec![button(false)]);
+            frame(vec![]);
+            assert_eq!(SELECTED.with(|s| s.borrow().clone()).as_deref(), Some(target));
+        }
+    }
+
+    /// As in the History tab: a chart, the viewer in a bottom panel, and
+    /// a clickable table filling the rest.
+    #[test]
+    fn click_in_history_layout() {
+        let doc = JsonDoc::new(r#"{"a": {"n": 5}, "b": "some text", "c": 2}"#.into());
+        let ctx = egui::Context::default();
+        let table_clicks = std::cell::Cell::new(0);
+        let frame = |events: Vec<egui::Event>| {
+            RECTS.with(|r| r.borrow_mut().clear());
+            let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 200.0), egui::Sense::hover());
+                    egui::TopBottomPanel::bottom("rec").resizable(true).default_height(220.0).height_range(80.0..=ui.available_height().max(100.0)).show_inside(ui, |ui| {
+                        ui.strong("Value of …");
+                        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                            show(ui, "t", &doc);
+                        });
+                    });
+                    ui.strong("Values");
+                    egui::ScrollArea::horizontal().auto_shrink([false; 2]).show(ui, |ui| {
+                        egui_extras::TableBuilder::new(ui)
+                            .striped(true)
+                            .resizable(true)
+                            .sense(egui::Sense::click())
+                            .column(egui_extras::Column::initial(190.0))
+                            .column(egui_extras::Column::initial(900.0))
+                            .auto_shrink([false; 2])
+                            .header(20.0, |mut h| {
+                                h.col(|ui| {
+                                    ui.strong("Time");
+                                });
+                                h.col(|ui| {
+                                    ui.strong("Value");
+                                });
+                            })
+                            .body(|body| {
+                                body.rows(20.0, 100, |mut row| {
+                                    row.col(|ui| {
+                                        ui.label("t");
+                                    });
+                                    row.col(|ui| {
+                                        ui.label("v");
+                                    });
+                                    if row.response().clicked() {
+                                        table_clicks.set(table_clicks.get() + 1);
+                                    }
+                                });
+                            });
+                    });
+                });
+            });
+        };
+        frame(vec![]);
+        frame(vec![]);
+        for target in ["b", "c", "a.n"] {
+            let (_, x, y) = RECTS.with(|r| r.borrow().iter().find(|(p, ..)| p == target).cloned()).expect(target);
+            let pos = egui::pos2(x + 12.0, y);
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(vec![button(true)]);
+            frame(vec![button(false)]);
+            frame(vec![]);
+            assert_eq!(SELECTED.with(|s| s.borrow().clone()).as_deref(), Some(target), "clicked at {pos:?}; table rows clicked: {}", table_clicks.get());
+            // Its buttons are right under it.
+            let (_, _, top) = RECTS.with(|r| r.borrow().iter().find(|(p, ..)| *p == format!("buttons:{target}")).cloned()).expect("buttons");
+            let (_, _, y) = RECTS.with(|r| r.borrow().iter().find(|(p, ..)| p == target).cloned()).expect(target);
+            assert!(top > y && top - y < 20.0, "{target}: buttons at {top}, field at {y}; {:?}", RECTS.with(|r| r.borrow().clone()));
+        }
     }
 
     #[test]

@@ -30,7 +30,9 @@ pub struct HistUi {
     series: Option<Series>,
     pending: Option<Pending<Result<Series, String>>>,
     /// (topic, range) of the last request, and when it was made.
-    asked: Option<(String, usize, f64)>,
+    asked: Option<(String, Option<String>, usize, f64)>,
+    /// A JSON field plotted out of a series of whole messages: (series, field).
+    field: Option<(String, String)>,
     /// Day readings of the shown series, for the use per day / month.
     days: Option<(String, Days)>,
     days_pending: Option<Pending<(String, Days)>>,
@@ -60,8 +62,11 @@ pub struct HistUi {
     /// looked at, whether its service file is there / starts at login.
     rec: crate::recorder::Status,
     rec_at: f64,
-    rec_unit: (bool, bool),
-    rec_unit_at: f64,
+    /// The service as systemd sees it, asked off the window's thread.
+    svc: crate::recorder::Service,
+    svc_at: f64,
+    svc_pending: Option<Arc<Mutex<Option<crate::recorder::Service>>>>,
+    svc_refreshed: bool,
     rec_job: Option<Arc<Mutex<Option<Result<String, String>>>>>,
     rec_log: Option<String>,
 }
@@ -75,6 +80,7 @@ impl Default for HistUi {
             series: None,
             pending: None,
             asked: None,
+            field: None,
             days: None,
             days_pending: None,
             days_at: f64::NEG_INFINITY,
@@ -94,8 +100,10 @@ impl Default for HistUi {
             find_field: false,
             rec: Default::default(),
             rec_at: f64::NEG_INFINITY,
-            rec_unit: (false, false),
-            rec_unit_at: f64::NEG_INFINITY,
+            svc: Default::default(),
+            svc_at: f64::NEG_INFINITY,
+            svc_pending: None,
+            svc_refreshed: false,
             rec_job: None,
             rec_log: None,
         }
@@ -118,54 +126,98 @@ impl App {
     }
 
     fn recorder_section(&mut self, ui: &mut egui::Ui) {
+        use crate::recorder;
         let h = &mut self.hist_ui;
         let t = now();
-        if t - h.rec_unit_at >= 15.0 {
-            h.rec_unit_at = t;
-            h.rec_unit = crate::recorder::installed();
+        // systemd's view: every 10 s while shown, at once after an action.
+        if let Some(p) = &h.svc_pending {
+            let got = p.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(s) = got {
+                h.svc = s;
+                h.svc_pending = None;
+            }
+        }
+        if h.svc_pending.is_none() && h.rec_job.is_none() && t - h.svc_at >= 10.0 {
+            h.svc_at = t;
+            let refresh = !std::mem::replace(&mut h.svc_refreshed, true);
+            let slot: Arc<Mutex<Option<recorder::Service>>> = Arc::default();
+            let s = slot.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                if refresh {
+                    recorder::refresh_unit();
+                }
+                *s.lock().unwrap_or_else(|e| e.into_inner()) = Some(recorder::service());
+                ctx.request_repaint();
+            });
+            h.svc_pending = Some(slot);
         }
         let done = h.rec_job.as_ref().and_then(|job| job.lock().unwrap_or_else(|e| e.into_inner()).take());
-        {
-            if let Some(res) = done {
-                h.note = res.unwrap_or_else(|e| format!("The background recorder: {e}"));
-                h.rec_job = None;
-                h.rec_at = f64::NEG_INFINITY;
-                h.rec_unit_at = f64::NEG_INFINITY;
+        if let Some(res) = done {
+            h.note = res.unwrap_or_else(|e| format!("The background recorder: {e}"));
+            h.rec_job = None;
+            h.rec_at = f64::NEG_INFINITY;
+            h.svc_at = f64::NEG_INFINITY;
+            if h.rec_log.is_some() {
+                h.rec_log = Some(recorder::journal());
             }
         }
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             ui.heading("Background recorder");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("?").on_hover_text("About the background recorder (Help tab)").clicked() {
+                    crate::help::request(ui.ctx(), "history.md#the-background-recorder");
+                }
+            });
         });
+        let svc = h.svc.clone();
         let info = |k: &str| h.rec.info.get(k).cloned().unwrap_or_default();
+        let green = Color32::from_rgb(80, 190, 110);
         if h.rec.running {
-            ui.label(RichText::new("\u{25cf} Recording, also with this window closed").color(Color32::from_rgb(80, 190, 110)));
+            ui.label(RichText::new("\u{25cf} Recording, also with this window closed").color(green));
             ui.label(RichText::new(format!("{}\n{} values since {}", info("state"), info("values"), info("started"))).weak().small());
+        } else if svc.active == "failed" || svc.active == "activating" {
+            ui.label(RichText::new(format!("\u{26a0} Not running ({}): see the log", if svc.result.is_empty() { &svc.active } else { &svc.result })).color(ui.visuals().warn_fg_color));
         } else {
-            ui.label(RichText::new("Off: values are recorded only while this window is open.").weak().small());
+            ui.label(RichText::new("\u{25cb} Stopped: values are recorded only while this window is open.").weak());
+        }
+        if !svc.available && h.svc_at.is_finite() && h.svc_pending.is_none() {
+            ui.label(RichText::new("systemd isn't available here: run \u{201c}mqtt-explorer --recorder\u{201d} some other way to record without the window.").weak().small());
+            return;
         }
         let busy = h.rec_job.is_some();
-        let mut start: Option<fn() -> Result<String, String>> = None;
+        let mut job: Option<Box<dyn FnOnce() -> Result<String, String> + Send>> = None;
+        let mut auto = svc.enabled;
+        let tip = "Start the recorder when the computer starts, before anyone logs in, and keep it running until stopped";
+        if ui.add_enabled(!busy, egui::Checkbox::new(&mut auto, "Start with the system")).on_hover_text(tip).changed() {
+            job = Some(Box::new(move || recorder::set_autostart(auto)));
+        }
+        if svc.enabled && !svc.linger {
+            ui.label(RichText::new("Starts at login only: lingering is off (loginctl enable-linger).").weak().small());
+        }
         ui.horizontal_wrapped(|ui| {
-            if h.rec.running || h.rec_unit.1 {
-                if ui.add_enabled(!busy, egui::Button::new("Turn off")).on_hover_text("Stop the service and don't start it at login any more").clicked() {
-                    start = Some(crate::recorder::turn_off);
+            let running = h.rec.running || svc.active == "active";
+            if !running && ui.add_enabled(!busy, egui::Button::new("Start")).on_hover_text("Start it now; it keeps running, restarting by itself if it fails, until stopped").clicked() {
+                job = Some(Box::new(recorder::start));
+            }
+            if running {
+                let stop_tip = if svc.enabled { "Stop it now (it starts again with the system unless \u{201c}Start with the system\u{201d} is off)" } else { "Stop it now" };
+                if ui.add_enabled(!busy, egui::Button::new("Stop")).on_hover_text(stop_tip).clicked() {
+                    job = Some(Box::new(recorder::stop));
                 }
-            } else if ui
-                .add_enabled(!busy, egui::Button::new("Turn on"))
-                .on_hover_text("Record with a small program of its own, without a window: a systemd user service that starts at every login, so no value is missed while this window is closed")
-                .clicked()
-            {
-                start = Some(crate::recorder::turn_on);
+                if ui.add_enabled(!busy, egui::Button::new("Restart")).on_hover_text("Stop and start it again (with this version of the program)").clicked() {
+                    job = Some(Box::new(recorder::restart));
+                }
             }
-            if (h.rec.running || h.rec_unit.0) && ui.button("Log").on_hover_text("Its last messages (journalctl)").clicked() {
-                h.rec_log = if h.rec_log.is_some() { None } else { Some(crate::recorder::journal()) };
+            if (running || svc.file) && ui.selectable_label(h.rec_log.is_some(), "Log").on_hover_text("Its last messages (journalctl)").clicked() {
+                h.rec_log = if h.rec_log.is_some() { None } else { Some(recorder::journal()) };
             }
-            if busy {
+            if busy || h.svc_pending.is_some() && !h.svc_at.is_finite() {
                 ui.spinner();
             }
         });
-        if let Some(f) = start {
+        if let Some(f) = job {
             let slot: Arc<Mutex<Option<Result<String, String>>>> = Arc::default();
             let s = slot.clone();
             let ctx = ui.ctx().clone();
@@ -501,15 +553,19 @@ impl App {
                 }
             }
         }
+        let field = h.field.as_ref().filter(|(s, _)| *s == h.topic).map(|(_, f)| f.clone());
+        if field.is_some() {
+            h.view = View::Chart;
+        }
         let stale = match &h.asked {
-            Some((topic, range, at)) => *topic != h.topic || *range != h.range || t - at > REFRESH_S,
+            Some((topic, f, range, at)) => *topic != h.topic || *f != field || *range != h.range || t - at > REFRESH_S,
             None => true,
         };
         if stale && h.pending.is_none() {
-            let (topic, span) = (h.topic.clone(), RANGES[h.range].1);
+            let (topic, span, f) = (h.topic.clone(), RANGES[h.range].1, field.clone());
             let buckets = (ui.available_width() / 2.0).clamp(50.0, 800.0) as usize;
-            h.asked = Some((topic.clone(), h.range, t));
-            h.pending = Some(self.history.ask(move |c| history::series(c, &topic, t - span, t, buckets).map_err(|e| e.to_string())));
+            h.asked = Some((topic.clone(), field.clone(), h.range, t));
+            h.pending = Some(self.history.ask(move |c| history::series_of(c, &topic, f.as_deref(), t - span, t, buckets).map_err(|e| e.to_string())));
         }
         if let Some(p) = &h.days_pending {
             if let Some(d) = p.take() {
@@ -530,15 +586,29 @@ impl App {
         let recorded = history::recorders(&all, topic).iter().any(|r| r.0 == h.topic);
 
         ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(history::series_label(&h.topic)).size(16.0).strong()).truncate());
-            if !recorded {
+            let mut name = history::series_label(&h.topic);
+            if let Some(f) = &field {
+                name = format!("{name} \u{203a} {f}");
+            }
+            ui.add(egui::Label::new(RichText::new(name).size(16.0).strong()).truncate());
+            if field.is_some() {
+                if ui.small_button("\u{2716} Whole messages").on_hover_text("Back to the recorded messages themselves").clicked() {
+                    h.field = None;
+                    h.row = None;
+                }
+            } else if !recorded {
                 ui.label(RichText::new("(not being recorded now)").weak());
             }
         });
+        if field.is_some() {
+            ui.label(RichText::new("A field read out of the recorded messages. To keep only this field from now on, use \u{201c}Record this field\u{201d}.").weak().small());
+        }
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut h.view, View::Chart, "Values");
-            ui.selectable_value(&mut h.view, View::Days, "Use per day").on_hover_text("For counters (energy, water, gas \u{2026}): how much each day added");
-            ui.selectable_value(&mut h.view, View::Months, "Use per month");
+            if field.is_none() {
+                ui.selectable_value(&mut h.view, View::Days, "Use per day").on_hover_text("For counters (energy, water, gas \u{2026}): how much each day added");
+                ui.selectable_value(&mut h.view, View::Months, "Use per month");
+            }
             ui.separator();
             if h.view == View::Chart {
                 for (i, (name, _)) in RANGES.iter().enumerate() {
@@ -555,11 +625,15 @@ impl App {
                 }
                 let can = h.series.as_ref().is_some_and(|s| s.count > 0) && h.busy.is_none();
                 if ui.add_enabled(can, egui::Button::new("Export CSV")).on_hover_text("Save the values of the shown time span to a CSV file in your Downloads folder").clicked() {
-                    let (topic, span) = (h.topic.clone(), RANGES[h.range].1);
-                    let path = download_dir().join(format!("{}-{}.csv", slug(&topic), fmt_local(t, "%Y%m%d-%H%M")));
+                    let (topic, span, f) = (h.topic.clone(), RANGES[h.range].1, field.clone());
+                    let name = match &f {
+                        Some(f) => format!("{topic}-{f}"),
+                        None => topic.clone(),
+                    };
+                    let path = download_dir().join(format!("{}-{}.csv", slug(&name), fmt_local(t, "%Y%m%d-%H%M")));
                     h.busy = Some(self.history.ask(move |c| {
                         let _ = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
-                        match history::export_csv(c, &topic, t - span, t, &path) {
+                        match history::export_csv(c, &topic, f.as_deref(), t - span, t, &path) {
                             Ok(n) => format!("Saved {n} values to {}", path.display()),
                             Err(e) => format!("Could not export: {e}"),
                         }
@@ -575,7 +649,7 @@ impl App {
             use_bars(ui, h, t);
             return;
         }
-        let Some(s) = h.series.as_ref().filter(|s| s.topic == h.topic) else {
+        let Some(s) = h.series.as_ref().filter(|s| s.topic == h.topic && s.field == field) else {
             ui.label(RichText::new("Reading\u{2026}").weak());
             return;
         };
@@ -597,6 +671,8 @@ impl App {
         // The value picked in the table, in the record viewer (resizable).
         let mut copied = None;
         let mut close = false;
+        // From the record viewer: (record it?, field).
+        let mut field_act: Option<(bool, String)> = None;
         if let Some((ts, doc)) = &h.row {
             egui::TopBottomPanel::bottom("history-record").resizable(true).default_height(220.0).height_range(80.0..=ui.available_height().max(100.0)).show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -608,7 +684,20 @@ impl App {
                     });
                 });
                 egui::ScrollArea::vertical().id_salt("history-record").auto_shrink([false; 2]).show(ui, |ui| {
-                    copied = crate::jsonview::show(ui, "history-record", doc);
+                    copied = crate::jsonview::show_with(ui, "history-record", doc, |ui, p| {
+                        // The path inside the whole message.
+                        let full = match &field {
+                            Some(f) if p.starts_with('[') => format!("{f}{p}"),
+                            Some(f) => format!("{f}.{p}"),
+                            None => p.to_string(),
+                        };
+                        if ui.small_button("\u{1f4c8} Plot this field").on_hover_text("Chart, table and export of this field over time, from the recorded messages").clicked() {
+                            field_act = Some((false, full.clone()));
+                        }
+                        if ui.small_button("Record this field").on_hover_text("From now on, also save this field as a series of its own").clicked() {
+                            field_act = Some((true, full));
+                        }
+                    });
                 });
             });
         }
@@ -666,6 +755,25 @@ impl App {
         }
         if let Some(n) = copied {
             h.note = n;
+        }
+        if let Some((record, f)) = field_act {
+            let series = h.topic.clone();
+            if record {
+                let (topic, inner) = history::split_series(&series);
+                let path = match inner {
+                    Some(i) if f.starts_with('[') => format!("{i}{f}"),
+                    Some(i) => format!("{i}.{f}"),
+                    None => f.clone(),
+                };
+                let topic = topic.to_string();
+                self.record_field(&topic, &path);
+                self.hist_ui.note = self.info.clone();
+                self.hist_ui.topics_at = f64::NEG_INFINITY;
+                return;
+            } else {
+                h.field = Some((series, f));
+                h.row = None;
+            }
         }
     }
 

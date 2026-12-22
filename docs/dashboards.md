@@ -3,6 +3,9 @@
 A dashboard is a page of widgets laid out on a grid. You can have as many dashboards as you
 like; the list at the top left of the Dashboard tab switches between them.
 
+**Rest the pointer on a widget** to see its topic and how long ago its last message came
+("Last message 12 s ago (14:03:07)"): a quick way to spot a sensor that went quiet.
+
 ## The toolbar
 
 * **New**, **Rename**, **Delete** manage dashboards. Deleting first takes a

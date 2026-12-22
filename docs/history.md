@@ -70,6 +70,16 @@ Under the chart, the newest values (up to 200) with their times.
   [The JSON viewer](explorer.md#the-json-viewer)). Drag the viewer's top edge to make it taller;
   **✖** closes it.
 
+### Plotting a field of the recorded messages
+
+When a series holds whole JSON messages, click a field in the record viewer and press
+**📈 Plot this field**. The chart, the figures, the table and **Export CSV** then show that field
+over time, read out of the recorded messages, back to the first one. Numbers are plotted, and
+`true`/`false` as 1 and 0; other values are listed in the table. **✖ Whole messages** goes back.
+
+**Record this field** next to it adds the field to the recording list, so from then on it is
+also saved as a series of its own.
+
 ### Export and delete
 
 * **Export CSV** saves the shown time span to your Downloads folder as
@@ -95,27 +105,30 @@ The [alert log](rules.md#the-alert-log) lives in the same database.
 
 While the window is closed, nothing is recorded by it. The **background recorder** records
 anyway: a small part of the program without a window (`mqtt-explorer --recorder`) that runs as a
-systemd user service, starts at every login and starts again by itself if it fails.
+systemd user service. Control it under **Background recorder**, at the bottom of the History
+tab's left panel:
 
-* **Turn on** (under **Background recorder**, at the bottom of the left panel) writes the service
-  file `~/.config/systemd/user/mqtt-explorer-recorder.service` and starts it. **Turn off** stops
-  it and keeps it from starting at login.
-* While it runs, the panel says so, with its connection state and how many values it has saved,
-  and the window stops recording by itself: each value is saved once.
+* **Start with the system**: the recorder starts when the computer starts, before anyone logs
+  in, and keeps running. Ticking it also starts it now. For starting before login, systemd needs
+  "lingering" for your user; the program turns it on (`loginctl enable-linger`, which most
+  systems allow without a password). Unticking it leaves the recorder running until you stop it.
+* **Start**, **Stop**, **Restart**: now. Once started, it keeps running until stopped: if it
+  fails or is killed, systemd starts it again within seconds. **Stop** lasts until the next start
+  (or the next boot, with **Start with the system** ticked).
+* **Log** shows its last messages; they are also in the journal:
+  `journalctl --user -u mqtt-explorer-recorder`.
+
+The panel shows whether it runs, its connection state and how many values it has saved. While it
+runs, a green **● Recorder** shows in the status bar, and the window stops recording by itself:
+each value is saved once.
+
 * It uses the settings of the Connection tab and records the same lines, including the
   [energy meters](#energy-meters). Changes in the window (a new line, a field, a different
   broker) reach it within a few seconds.
 * For a broker that needs a password, tick **Remember password** in the Connection tab: the
   recorder can only use a saved password.
-* **Log** shows its last messages; they are also in the journal:
-  `journalctl --user -u mqtt-explorer-recorder`.
-
-A user service runs while you are logged in. To have it run from boot, with nobody logged in
-(a Raspberry Pi in a cupboard), allow it once in a terminal:
-
-```
-loginctl enable-linger
-```
+* Its service file is `~/.config/systemd/user/mqtt-explorer-recorder.service`, written by the
+  program (and brought up to date by newer versions).
 
 Values that arrive while neither the window nor the recorder runs (the computer is off, the
 broker is down) are not recorded: MQTT doesn't keep them for later.

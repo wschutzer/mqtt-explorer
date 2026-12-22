@@ -63,8 +63,9 @@ History tab.
 * **Tree** / **Text** switch between the tree and the formatted text.
 * Branches (objects `{…}` and lists `[…]`) say how many fields or items they hold. The first two
   levels start open; **Expand all** and **Collapse all** open or close everything.
-* **Click a field** to select it. Its path appears under the viewer, in the form widgets and
-  rules use (`sensor.values[0]`), with **Copy path** and **Copy value** buttons.
+* **Click a field** to select it. Right under it appear its path, in the form widgets and
+  rules use (`sensor.values[0]`), and buttons: **Copy path**, **Copy value**, and more where
+  they apply (record it, set an alert, plot it). Click it again to close them.
 * In the Explorer, the selected field also has **Record this field**, which saves its values to the
   [history](history.md) as a series of its own, and **Alert on this field…**, which starts an
   [alert rule](rules.md) watching it.

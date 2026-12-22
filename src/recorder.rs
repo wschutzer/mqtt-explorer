@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const UNIT: &str = "mqtt-explorer-recorder.service";
+/// Exit code when another recorder holds the lock (no restart for it).
+const ALREADY_RUNNING: i32 = 3;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -165,7 +167,8 @@ pub fn run() -> i32 {
     }
     if !locked {
         log("another recorder is already running; this one stops");
-        return 0;
+        // The service file says not to restart after this code.
+        return ALREADY_RUNNING;
     }
     unsafe {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
@@ -266,17 +269,20 @@ pub fn run() -> i32 {
     0
 }
 
-/// The service file for systemd, for this program.
+/// The service file for systemd, for this program. It restarts whatever
+/// happens, unless stopped (or another recorder already runs).
 pub fn unit_text(exe: &std::path::Path) -> String {
     format!(
         "[Unit]\n\
          Description=MQTT Explorer background recorder (History tab)\n\
          Documentation=https://github.com/wschutzer/mqtt-explorer/blob/main/docs/history.md\n\
+         StartLimitIntervalSec=0\n\
          \n\
          [Service]\n\
          ExecStart=\"{}\" --recorder\n\
-         Restart=on-failure\n\
-         RestartSec=10\n\
+         Restart=always\n\
+         RestartSec=5\n\
+         RestartPreventExitStatus={ALREADY_RUNNING}\n\
          Nice=5\n\
          \n\
          [Install]\n\
@@ -290,61 +296,187 @@ pub fn unit_path() -> Option<PathBuf> {
     Some(base.join("systemd/user").join(UNIT))
 }
 
-/// Is the service file there, and set to start at login?
-pub fn installed() -> (bool, bool) {
-    let file = unit_path().is_some_and(|p| p.exists());
-    let enabled = file
-        && std::process::Command::new("systemctl")
-            .args(["--user", "is-enabled", "--quiet", UNIT])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-    (file, enabled)
+/// The program a service file starts.
+fn unit_exe(text: &str) -> Option<PathBuf> {
+    let line = text.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+    let exe = match line.strip_prefix('"') {
+        Some(r) => &r[..r.find('"')?],
+        None => line.split_whitespace().next()?,
+    };
+    Some(PathBuf::from(exe))
 }
 
-fn systemctl(args: &[&str]) -> Result<(), String> {
-    let out = std::process::Command::new("systemctl").arg("--user").args(args).output().map_err(|e| format!("systemctl: {e}"))?;
+/// The service as systemd sees it.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Service {
+    /// systemd answered at all.
+    pub available: bool,
+    /// The service file is there.
+    pub file: bool,
+    /// Started at boot (or login without lingering).
+    pub enabled: bool,
+    /// "active", "inactive", "failed", "activating" …
+    pub active: String,
+    /// When it last started (systemd's words), and why it last stopped.
+    pub since: String,
+    pub result: String,
+    /// User services run from boot, without logging in.
+    pub linger: bool,
+}
+
+fn exec(cmd: &str, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new(cmd).args(args).stdin(std::process::Stdio::null()).output().map_err(|e| format!("{cmd}: {e}"))?;
     if out.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() { format!("{cmd} {} failed", args.join(" ")) } else { err })
     }
 }
 
-/// Write the service file and start it, now and at every login.
-pub fn turn_on() -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+fn systemctl(args: &[&str]) -> Result<String, String> {
+    let mut all = vec!["--user"];
+    all.extend_from_slice(args);
+    exec("systemctl", &all)
+}
+
+fn uid() -> String {
+    unsafe { libc::getuid() }.to_string()
+}
+
+/// Ask systemd (takes a moment: call it off the window's thread).
+pub fn service() -> Service {
+    let mut s = Service::default();
+    let Ok(text) = systemctl(&["show", UNIT, "--property=LoadState,ActiveState,UnitFileState,ActiveEnterTimestamp,Result"]) else {
+        return s;
+    };
+    s.available = true;
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("LoadState", v)) => s.file = v == "loaded",
+            Some(("ActiveState", v)) => s.active = v.to_string(),
+            Some(("UnitFileState", v)) => s.enabled = v == "enabled",
+            Some(("ActiveEnterTimestamp", v)) => s.since = v.to_string(),
+            Some(("Result", v)) => s.result = v.to_string(),
+            _ => {}
+        }
+    }
+    s.linger = exec("loginctl", &["show-user", &uid(), "--property=Linger", "--value"]).is_ok_and(|v| v.trim() == "yes");
+    s
+}
+
+/// Write the service file for `exe`, if it says something else; tell systemd.
+fn write_unit(exe: &std::path::Path) -> Result<bool, String> {
     let path = unit_path().ok_or("no home folder")?;
+    let text = unit_text(exe);
+    if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+        return Ok(false);
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, unit_text(&exe)).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
     systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", "--now", UNIT])?;
-    // A recorder already running with an older program file: restart it.
-    systemctl(&["try-restart", UNIT])?;
-    Ok("The background recorder is on: it starts at every login and keeps recording with this window closed.".into())
+    Ok(true)
 }
 
-/// Stop it and don't start it at login any more (the file stays).
-pub fn turn_off() -> Result<String, String> {
-    systemctl(&["disable", "--now", UNIT])?;
-    Ok("The background recorder is off: this window records while it is open.".into())
+/// A service file from an older version (it restarted only after a
+/// failure): bring its settings up to date, keeping the program it starts.
+pub fn refresh_unit() {
+    let Some(path) = unit_path() else { return };
+    let Some(exe) = std::fs::read_to_string(&path).ok().and_then(|t| unit_exe(&t)) else { return };
+    if let Ok(true) = write_unit(&exe) {
+        let _ = systemctl(&["try-restart", UNIT]);
+    }
+}
+
+fn this_exe() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| e.to_string())
+}
+
+/// Start now (writing the service file if needed).
+pub fn start() -> Result<String, String> {
+    write_unit(&this_exe()?)?;
+    let _ = systemctl(&["reset-failed", UNIT]);
+    systemctl(&["start", UNIT])?;
+    Ok("The background recorder is running.".into())
+}
+
+/// Stop until started again (or until the next boot, if it starts with the system).
+pub fn stop() -> Result<String, String> {
+    systemctl(&["stop", UNIT])?;
+    Ok("The background recorder is stopped: this window records while it is open.".into())
+}
+
+pub fn restart() -> Result<String, String> {
+    write_unit(&this_exe()?)?;
+    let _ = systemctl(&["reset-failed", UNIT]);
+    systemctl(&["restart", UNIT])?;
+    Ok("The background recorder was restarted.".into())
+}
+
+/// Start with the system (and now), or not any more (it keeps running
+/// until stopped).
+pub fn set_autostart(on: bool) -> Result<String, String> {
+    if !on {
+        systemctl(&["disable", UNIT])?;
+        return Ok("The background recorder won't start with the system any more (it keeps running until stopped).".into());
+    }
+    write_unit(&this_exe()?)?;
+    systemctl(&["enable", UNIT])?;
+    let _ = systemctl(&["reset-failed", UNIT]);
+    systemctl(&["start", UNIT])?;
+    // User services run from boot only with "lingering" (allowed for
+    // oneself without a password on most systems).
+    match exec("loginctl", &["enable-linger"]) {
+        Ok(_) => Ok("The background recorder runs, and starts with the system.".into()),
+        Err(e) => Ok(format!("The background recorder runs and starts at login; to start it with the system, run \u{201c}loginctl enable-linger\u{201d} ({e}).")),
+    }
+}
+
+/// `mqtt-explorer --recorder-service ACTION`: the History tab's controls
+/// from a terminal (a Raspberry Pi without a screen).
+pub fn control(action: &str) -> i32 {
+    let res = match action {
+        "start" => start(),
+        "stop" => stop(),
+        "restart" => restart(),
+        "enable" => set_autostart(true),
+        "disable" => set_autostart(false),
+        "status" => {
+            let s = service();
+            let st = status();
+            println!("service: {}", if !s.available { "systemd not available".into() } else if !s.file { "not set up".into() } else { format!("{}{}", s.active, if s.result.is_empty() || s.result == "success" { String::new() } else { format!(" ({})", s.result) }) });
+            println!("starts with the system: {}", if s.enabled && s.linger { "yes" } else if s.enabled { "at login (lingering is off)" } else { "no" });
+            if st.running {
+                for k in ["pid", "state", "started", "values", "lines"] {
+                    println!("{k}: {}", st.info.get(k).map(String::as_str).unwrap_or(""));
+                }
+            } else {
+                println!("recorder: not running");
+            }
+            return 0;
+        }
+        other => Err(format!("unknown action \u{201c}{other}\u{201d}: start, stop, restart, enable, disable or status")),
+    };
+    match res {
+        Ok(m) => {
+            println!("{m}");
+            0
+        }
+        Err(e) => {
+            eprintln!("mqtt-explorer: {e}");
+            1
+        }
+    }
 }
 
 /// Its last lines in the journal.
 pub fn journal() -> String {
-    match std::process::Command::new("journalctl").args(["--user", "-u", UNIT, "-n", "30", "--no-pager", "-o", "short-iso"]).output() {
-        Ok(o) => {
-            let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if t.is_empty() {
-                String::from_utf8_lossy(&o.stderr).trim().to_string()
-            } else {
-                t
-            }
-        }
-        Err(e) => format!("journalctl: {e}"),
+    match exec("journalctl", &["--user", "-u", UNIT, "-n", "30", "--no-pager", "-o", "short-iso"]) {
+        Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
+        Ok(_) => "Nothing in the journal yet.".into(),
+        Err(e) => e,
     }
 }
 
@@ -357,6 +489,9 @@ mod tests {
         let u = unit_text(std::path::Path::new("/home/me/.local/bin/mqtt-explorer"));
         assert!(u.contains("ExecStart=\"/home/me/.local/bin/mqtt-explorer\" --recorder\n"));
         assert!(u.contains("WantedBy=default.target"));
+        assert!(u.contains("Restart=always\n") && u.contains("RestartPreventExitStatus=3\n"));
+        assert_eq!(unit_exe(&u), Some(PathBuf::from("/home/me/.local/bin/mqtt-explorer")));
+        assert_eq!(unit_exe("ExecStart=/usr/bin/x --recorder"), Some(PathBuf::from("/usr/bin/x")));
     }
 
     #[test]

@@ -102,6 +102,7 @@ first.
 |---|---|
 | `mqtt-explorer` | starts the program |
 | `mqtt-explorer --recorder` | records the History tab's topics without a window (the [background recorder](history.md#the-background-recorder)) |
+| `mqtt-explorer --recorder-service ACTION` | controls the background recorder's service: `start`, `stop`, `restart`, `enable` (start with the system), `disable`, `status` |
 | `mqtt-explorer --docs-html DIR` | writes this manual as web pages into `DIR` |
 | `mqtt-explorer --scan-cameras` | lists cameras and RTSP servers on the local network |
 | `CAMERA_PASSWORD=… mqtt-explorer --find-streams HOST[:PORT] USER` | lists a camera's streams |

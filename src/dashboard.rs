@@ -2063,6 +2063,17 @@ fn grid(
                 child.multiply_opacity(opacity.max(0.2));
             }
             let accent = if w.color == manage::DEFAULT_COLOR { scheme_accent } else { None };
+            // Hovering a widget tells how fresh its data is. (Registered
+            // before the body, so the widget's own controls stay on top.)
+            if !dui.edit_mode && w.kind.subscribes() && !w.sub_topic.trim().is_empty() {
+                let last = st.last_ts;
+                let topic = w.sub_topic.trim().to_string();
+                ui.interact(rect, Id::new(("wage", w.id)), Sense::hover()).on_hover_ui(|ui| {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                    ui.label(RichText::new(&topic).monospace().small());
+                    ui.label(freshness(now, last));
+                });
+            }
             body(&mut child, w, st, out, now, accent);
 
             if dui.edit_mode {
@@ -2297,6 +2308,16 @@ fn card(ui: &egui::Ui, rect: Rect, highlight: bool, scheme_fill: Option<Color32>
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// "Last message 12 s ago (14:03:07)".
+pub fn freshness(now: f64, last: f64) -> String {
+    if last <= 0.0 {
+        return "No message since the program started".to_string();
+    }
+    let ago = crate::util::ago(now - last);
+    let when = if now - last < 86400.0 { fmt_hms(last) } else { crate::util::fmt_datetime(last) };
+    format!("Last message {ago} ({when})")
 }
 
 /// Add space so content of height `h` ends up vertically centered.

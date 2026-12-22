@@ -226,6 +226,22 @@ pub fn parse_color(s: &str) -> Option<[u8; 3]> {
     None
 }
 
+/// How long ago, roughly: "just now", "12 s ago", "5 min ago", "3 h 20 min ago", "2 days ago".
+pub fn ago(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    match s {
+        0..=1 => "just now".into(),
+        2..=59 => format!("{s} s ago"),
+        60..=3599 => format!("{} min ago", s / 60),
+        3600..=86399 => match (s % 3600) / 60 {
+            0 => format!("{} h ago", s / 3600),
+            m => format!("{} h {m} min ago", s / 3600),
+        },
+        _ if s < 2 * 86400 => "1 day ago".into(),
+        _ => format!("{} days ago", s / 86400),
+    }
+}
+
 /// Values a text field's grey hint offers to fill in: its example
 /// ("e.g. home/#") or its default ("ON  (received value meaning on)").
 /// Hints that only describe the field ("optional: …", "empty = …") offer none.
@@ -380,6 +396,17 @@ mod tests {
         assert_eq!(preview(b"a\nb", 10), "a b");
         assert_eq!(preview("é".repeat(50).as_bytes(), 5), "ééééé\u{2026}");
         assert!(preview(&[0xff, 0xfe], 10).starts_with("<binary>"));
+    }
+
+    #[test]
+    fn ages() {
+        assert_eq!(ago(0.4), "just now");
+        assert_eq!(ago(12.0), "12 s ago");
+        assert_eq!(ago(300.0), "5 min ago");
+        assert_eq!(ago(3.0 * 3600.0 + 1200.0), "3 h 20 min ago");
+        assert_eq!(ago(7200.0), "2 h ago");
+        assert_eq!(ago(90000.0), "1 day ago");
+        assert_eq!(ago(5.0 * 86400.0), "5 days ago");
     }
 
     #[test]

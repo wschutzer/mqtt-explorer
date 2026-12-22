@@ -1176,6 +1176,14 @@ impl App {
                     s.push_str(&format!("   Not checked by rules: {skipped}"));
                 }
                 ui.label(s);
+                if self.watch.recorder_runs.load(Ordering::Relaxed) {
+                    let r = ui
+                        .add(egui::Label::new(RichText::new("\u{25cf} Recorder").color(Color32::from_rgb(80, 190, 110))).sense(Sense::click()))
+                        .on_hover_text("The background recorder is saving the History tab's topics (click for the History tab)");
+                    if r.clicked() {
+                        self.tab = Tab::History;
+                    }
+                }
             });
         });
     }

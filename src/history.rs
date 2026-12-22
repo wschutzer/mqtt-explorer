@@ -509,6 +509,8 @@ pub struct Point {
 #[derive(Clone, Debug, Default)]
 pub struct Series {
     pub topic: String,
+    /// A JSON field inside the recorded messages, if that is what is shown.
+    pub field: Option<String>,
     pub from: f64,
     pub to: f64,
     /// Numeric samples, averaged into buckets when there are many.
@@ -525,39 +527,93 @@ pub struct Series {
 }
 
 pub fn series(c: &Connection, topic: &str, from: f64, to: f64, buckets: usize) -> rusqlite::Result<Series> {
-    let mut s = Series { topic: topic.to_string(), from, to, ..Default::default() };
+    series_of(c, topic, None, from, to, buckets)
+}
+
+/// A JSON path of the viewer ("a.list[1].x") as SQLite writes it
+/// ("$.\"a\".\"list\"[1].\"x\""), keys quoted so any name works.
+pub fn sqlite_path(path: &str) -> String {
+    let mut out = String::from("$");
+    let mut rest = path;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('[') {
+            let end = r.find(']').unwrap_or(r.len());
+            out.push_str(&format!("[{}]", &r[..end]));
+            rest = r.get(end + 1..).unwrap_or("");
+        } else {
+            let r = rest.strip_prefix('.').unwrap_or(rest);
+            let end = r.find(['.', '[']).unwrap_or(r.len());
+            out.push_str(&format!(".\"{}\"", r[..end].replace('"', "")));
+            rest = &r[end..];
+        }
+    }
+    out
+}
+
+/// The samples of a series (`field`: None) or of one JSON field inside its
+/// recorded messages, as rows (ts, num, text): numbers and true/false
+/// (1/0) are plotted, the rest is text.
+fn source(field: Option<&str>) -> &'static str {
+    match field {
+        None => "WITH v AS (SELECT ts, num, text FROM samples WHERE topic = ?1 AND ts >= ?2 AND ts <= ?3)",
+        Some(_) => {
+            "WITH j AS (SELECT ts, text, CASE WHEN json_valid(text) THEN json_type(text, ?5) END AS jt
+                        FROM samples WHERE topic = ?1 AND ts >= ?2 AND ts <= ?3 AND text IS NOT NULL),
+                  v AS (SELECT ts,
+                        CASE WHEN jt IN ('integer', 'real') THEN json_extract(text, ?5) WHEN jt = 'true' THEN 1.0 WHEN jt = 'false' THEN 0.0 END AS num,
+                        CASE WHEN jt IN ('integer', 'real', 'true', 'false') THEN NULL ELSE json_extract(text, ?5) END AS text
+                        FROM j WHERE jt IS NOT NULL AND jt != 'null')"
+        }
+    }
+}
+
+/// Bind the parameters a statement uses, out of (topic id, from, to, bucket width, path).
+fn bind(st: &mut rusqlite::Statement, vals: &[&dyn rusqlite::ToSql]) -> rusqlite::Result<()> {
+    for i in 1..=st.parameter_count() {
+        st.raw_bind_parameter(i, vals[i - 1])?;
+    }
+    Ok(())
+}
+
+pub fn series_of(c: &Connection, topic: &str, field: Option<&str>, from: f64, to: f64, buckets: usize) -> rusqlite::Result<Series> {
+    let mut s = Series { topic: topic.to_string(), field: field.map(str::to_string), from, to, ..Default::default() };
     let Some(id) = c.query_row("SELECT id FROM topics WHERE name = ?1", [topic], |r| r.get::<_, i64>(0)).optional()? else {
         return Ok(s);
     };
-    let (count, numeric, min, max, avg): (i64, i64, Option<f64>, Option<f64>, Option<f64>) = c.query_row(
-        "SELECT COUNT(*), COUNT(num), MIN(num), MAX(num), AVG(num) FROM samples WHERE topic = ?1 AND ts >= ?2 AND ts <= ?3",
-        params![id, from, to],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
-    (s.count, s.numeric, s.min, s.max, s.avg) = (count as u64, numeric as u64, min, max, avg);
+    let src = source(field);
+    let path = field.map(sqlite_path).unwrap_or_default();
     let buckets = buckets.max(10);
-    if numeric as usize <= buckets * 2 {
-        let mut st = c.prepare_cached("SELECT ts, num FROM samples WHERE topic = ?1 AND ts >= ?2 AND ts <= ?3 AND num IS NOT NULL ORDER BY ts")?;
-        s.points = st
-            .query_map(params![id, from, to], |r| {
-                let (t, v): (f64, f64) = (r.get(0)?, r.get(1)?);
-                Ok(Point { t, min: v, avg: v, max: v })
-            })?
-            .collect::<Result<_, _>>()?;
-    } else {
-        let w = ((to - from) / buckets as f64).max(1e-3);
-        let mut st = c.prepare_cached(
-            "SELECT AVG(ts), MIN(num), AVG(num), MAX(num) FROM samples
-             WHERE topic = ?1 AND ts >= ?2 AND ts <= ?3 AND num IS NOT NULL
-             GROUP BY CAST((ts - ?2) / ?4 AS INTEGER) ORDER BY 1",
-        )?;
-        s.points = st
-            .query_map(params![id, from, to, w], |r| Ok(Point { t: r.get(0)?, min: r.get(1)?, avg: r.get(2)?, max: r.get(3)? }))?
-            .collect::<Result<_, _>>()?;
-        s.bucketed = true;
+    let w = ((to - from) / buckets as f64).max(1e-3);
+    let vals: [&dyn rusqlite::ToSql; 5] = [&id, &from, &to, &w, &path];
+    {
+        let mut st = c.prepare_cached(&format!("{src} SELECT COUNT(*), COUNT(num), MIN(num), MAX(num), AVG(num) FROM v"))?;
+        bind(&mut st, &vals)?;
+        let mut rows = st.raw_query();
+        if let Some(r) = rows.next()? {
+            let (count, numeric): (i64, i64) = (r.get(0)?, r.get(1)?);
+            (s.count, s.numeric, s.min, s.max, s.avg) = (count as u64, numeric as u64, r.get(2)?, r.get(3)?, r.get(4)?);
+        }
     }
-    let mut st = c.prepare_cached("SELECT ts, num, text FROM samples WHERE topic = ?1 AND ts >= ?2 AND ts <= ?3 ORDER BY ts DESC LIMIT 200")?;
-    s.latest = st.query_map(params![id, from, to], |r| Ok((r.get::<_, f64>(0)?, value_text(r.get(1)?, r.get(2)?))))?.collect::<Result<_, _>>()?;
+    let q = if s.numeric as usize <= buckets * 2 {
+        format!("{src} SELECT ts, num, num, num FROM v WHERE num IS NOT NULL ORDER BY ts")
+    } else {
+        s.bucketed = true;
+        format!("{src} SELECT AVG(ts), MIN(num), AVG(num), MAX(num) FROM v WHERE num IS NOT NULL GROUP BY CAST((ts - ?2) / ?4 AS INTEGER) ORDER BY 1")
+    };
+    {
+        let mut st = c.prepare_cached(&q)?;
+        bind(&mut st, &vals)?;
+        let mut rows = st.raw_query();
+        while let Some(r) = rows.next()? {
+            s.points.push(Point { t: r.get(0)?, min: r.get(1)?, avg: r.get(2)?, max: r.get(3)? });
+        }
+    }
+    let mut st = c.prepare_cached(&format!("{src} SELECT ts, num, text FROM v ORDER BY ts DESC LIMIT 200"))?;
+    bind(&mut st, &vals)?;
+    let mut rows = st.raw_query();
+    while let Some(r) = rows.next()? {
+        s.latest.push((r.get::<_, f64>(0)?, value_text(r.get(1)?, r.get(2)?)));
+    }
     Ok(s)
 }
 
@@ -569,15 +625,18 @@ fn value_text(num: Option<f64>, text: Option<String>) -> String {
 }
 
 /// Write a topic's samples between two times as CSV (time, unix time, value).
-pub fn export_csv(c: &Connection, topic: &str, from: f64, to: f64, path: &std::path::Path) -> Result<u64, String> {
+pub fn export_csv(c: &Connection, topic: &str, field: Option<&str>, from: f64, to: f64, path: &std::path::Path) -> Result<u64, String> {
     use std::io::Write;
     let id: Option<i64> = c.query_row("SELECT id FROM topics WHERE name = ?1", [topic], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
     let mut f = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?);
     writeln!(f, "time,unix_time,value").map_err(|e| e.to_string())?;
     let mut n = 0;
     if let Some(id) = id {
-        let mut st = c.prepare("SELECT ts, num, text FROM samples WHERE topic = ?1 AND ts >= ?2 AND ts <= ?3 ORDER BY ts").map_err(|e| e.to_string())?;
-        let mut rows = st.query(params![id, from, to]).map_err(|e| e.to_string())?;
+        let mut st = c.prepare(&format!("{} SELECT ts, num, text FROM v ORDER BY ts", source(field))).map_err(|e| e.to_string())?;
+        let path = field.map(sqlite_path).unwrap_or_default();
+        let w = 1.0f64;
+        bind(&mut st, &[&id, &from, &to, &w, &path]).map_err(|e| e.to_string())?;
+        let mut rows = st.raw_query();
         while let Some(r) = rows.next().map_err(|e| e.to_string())? {
             let ts: f64 = r.get(0).map_err(|e| e.to_string())?;
             let v = value_text(r.get(1).map_err(|e| e.to_string())?, r.get(2).map_err(|e| e.to_string())?);
@@ -764,6 +823,32 @@ mod tests {
     }
 
     #[test]
+    fn fields_inside_messages() {
+        assert_eq!(sqlite_path("a.list[1].x"), "$.\"a\".\"list\"[1].\"x\"");
+        assert_eq!(sqlite_path("[0]"), "$[0]");
+        assert_eq!(sqlite_path("odd key"), "$.\"odd key\"");
+        let c = mem();
+        add(&c, "p", 1.0, None, Some(r#"{"power": 10, "on": true, "name": "a", "sub": {"t": 2.5}}"#));
+        add(&c, "p", 2.0, None, Some(r#"{"power": 30.5, "on": false, "name": "b"}"#));
+        add(&c, "p", 3.0, None, Some("not json"));
+        add(&c, "p", 4.0, Some(7.0), None);
+        let s = series_of(&c, "p", Some("power"), 0.0, 10.0, 10).unwrap();
+        assert_eq!((s.count, s.numeric, s.min, s.max), (2, 2, Some(10.0), Some(30.5)));
+        assert_eq!(s.points.len(), 2);
+        assert_eq!(s.latest[0], (2.0, "30.5".to_string()));
+        let s = series_of(&c, "p", Some("on"), 0.0, 10.0, 10).unwrap();
+        assert_eq!(s.points.iter().map(|p| p.avg).collect::<Vec<_>>(), [1.0, 0.0]);
+        let s = series_of(&c, "p", Some("name"), 0.0, 10.0, 10).unwrap();
+        assert_eq!((s.count, s.numeric), (2, 0));
+        assert_eq!(s.latest[0].1, "b");
+        let s = series_of(&c, "p", Some("sub.t"), 0.0, 10.0, 10).unwrap();
+        assert_eq!((s.count, s.avg), (1, Some(2.5)));
+        // The whole series is unchanged: four values, one a number.
+        let s = series(&c, "p", 0.0, 10.0, 10).unwrap();
+        assert_eq!((s.count, s.numeric), (4, 1));
+    }
+
+    #[test]
     fn purge_and_delete() {
         let c = mem();
         let day = 86400.0;
@@ -826,7 +911,7 @@ mod tests {
         h.send(Req::Alert(AlertRow { ts: 102.0, rule: "r".into(), topic: "a/b".into(), event: "fired".into(), message: "m".into() }));
         let csv = dir.join("out.csv");
         let c2 = csv.clone();
-        let p = h.ask(move |c| (series(c, "a/b", 0.0, 200.0, 10).unwrap().count, export_csv(c, "a/b", 0.0, 200.0, &c2).unwrap(), alert_log(c, 10).unwrap().len()));
+        let p = h.ask(move |c| (series(c, "a/b", 0.0, 200.0, 10).unwrap().count, export_csv(c, "a/b", None, 0.0, 200.0, &c2).unwrap(), alert_log(c, 10).unwrap().len()));
         let t0 = Instant::now();
         let got = loop {
             if let Some(v) = p.take() {

@@ -36,6 +36,8 @@ fn main() -> eframe::Result<()> {
         println!(
             "mqtt-explorer {}\n\nMQTT explorer and widget dashboard.\nSettings: {}\n\n\
              mqtt-explorer --recorder         record the History tab's topics without a window\n\
+             mqtt-explorer --recorder-service start|stop|restart|enable|disable|status\n\
+                                              control it as a systemd user service\n\
              mqtt-explorer --docs-html DIR    write the manual as web pages\n\
              mqtt-explorer --scan-cameras     list cameras on the local network\n\
              CAMERA_PASSWORD=... mqtt-explorer --find-streams HOST[:PORT] [USER]",
@@ -48,6 +50,9 @@ fn main() -> eframe::Result<()> {
     // The background recorder (History tab), without a window.
     if args.get(1).map(String::as_str) == Some("--recorder") {
         std::process::exit(recorder::run());
+    }
+    if args.get(1).map(String::as_str) == Some("--recorder-service") {
+        std::process::exit(recorder::control(args.get(2).map(String::as_str).unwrap_or("status")));
     }
     // The manual as web pages.
     if args.get(1).map(String::as_str) == Some("--docs-html") {
