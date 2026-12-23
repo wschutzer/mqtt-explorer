@@ -665,8 +665,8 @@ pub(super) fn table(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState) {
                 if cfg.header {
                     for (i, h) in header.iter().enumerate() {
                         let arrow = match st.sort {
-                            Some((c, true)) if c == i => " \u{25b4}",
-                            Some((c, false)) if c == i => " \u{25be}",
+                            Some((c, true)) if c == i => " \u{23f6}",
+                            Some((c, false)) if c == i => " \u{23f7}",
                             _ => "",
                         };
                         let r = ui.add(Label::new(RichText::new(format!("{h}{arrow}")).strong()).sense(Sense::click()));

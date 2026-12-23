@@ -1487,7 +1487,7 @@ impl App {
                     self.info = "Payload copied to clipboard".into();
                 }
             }
-            ui.menu_button("Add to dashboard \u{25b8}", |ui| {
+            ui.menu_button("Add to dashboard \u{23f5}", |ui| {
                 for k in Kind::ALL.into_iter().filter(|k| k.subscribes() || *k == Kind::Button) {
                     if ui.button(k.label()).clicked() {
                         let mut ed = Editor::new_widget(k, self.next_id, self.cfg.current_dashboard);

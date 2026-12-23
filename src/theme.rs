@@ -191,3 +191,88 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod glyph_tests {
+    use super::*;
+
+    /// Every character the program writes (as `\u{…}` escapes or as such in
+    /// its text, comments aside) must be in its fonts: a missing one shows
+    /// as an empty box.
+    #[test]
+    fn every_symbol_has_a_glyph() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let mut chars = std::collections::BTreeMap::<char, String>::new();
+        // The program's text and the manual (the Help tab uses these fonts too).
+        let mut dirs = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/docs"))];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                if p.extension().is_none_or(|x| x != "rs" && x != "md") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                for (n, line) in text.lines().enumerate() {
+                    let code = line.trim_start();
+                    if code.starts_with("//") || code.starts_with("///") {
+                        continue;
+                    }
+                    let code = code.split(" // ").next().unwrap_or(code);
+                    let at = format!("{}:{}", p.file_name().unwrap().to_string_lossy(), n + 1);
+                    let mut rest = code;
+                    while let Some(i) = rest.find("\\u{") {
+                        let r = &rest[i + 3..];
+                        if let Some(end) = r.find('}') {
+                            if let Some(c) = u32::from_str_radix(&r[..end], 16).ok().and_then(char::from_u32) {
+                                chars.entry(c).or_insert_with(|| at.clone());
+                            }
+                        }
+                        rest = &rest[i + 3..];
+                    }
+                    for c in code.chars().filter(|c| !c.is_ascii()) {
+                        chars.entry(c).or_insert_with(|| at.clone());
+                    }
+                }
+            }
+        }
+        // A glyph's pixels in the font atlas, as egui draws it.
+        let pixels = |c: char, font: &FontId| -> Option<Vec<bool>> {
+            let g = ctx.fonts(|f| f.layout_no_wrap(c.to_string(), font.clone(), Color32::WHITE));
+            let uv = g.rows.first()?.glyphs.first()?.uv_rect;
+            let img = ctx.fonts(|f| f.image());
+            let (w, [x0, y0], [x1, y1]) = (img.size[0], uv.min, uv.max);
+            let mut out = Vec::new();
+            for y in y0 as usize..y1 as usize {
+                for x in x0 as usize..x1 as usize {
+                    out.push(img.pixels[y * w + x].a() > 100);
+                }
+            }
+            Some(out)
+        };
+        let fonts = [FontId::proportional(13.5), FontId::monospace(12.5)];
+        // egui's stand-in for missing characters: an empty square.
+        let boxes: Vec<Option<Vec<bool>>> = fonts.iter().map(|f| pixels('\u{25fb}', f)).collect();
+        let missing: Vec<String> = chars
+            .iter()
+            .filter(|(c, _)| !c.is_control() && !c.is_whitespace() && **c != '\u{fe0f}' && **c != '\u{25fb}')
+            // The power symbol isn't in the fonts: paint_icon draws it.
+            .filter(|(c, _)| **c != '\u{23fb}')
+            .filter(|(c, _)| {
+                // Proportional: the font of labels, buttons and menus.
+                fonts.iter().zip(&boxes).take(1).all(|(f, bx)| {
+                    let has = ctx.fonts(|fs| fs.has_glyph(f, **c));
+                    !has || pixels(**c, f) == *bx
+                })
+            })
+            .map(|(c, at)| format!("U+{:04X} {c} ({at})", *c as u32))
+            .collect();
+        assert!(missing.is_empty(), "no glyph for:\n{}", missing.join("\n"));
+    }
+}
+

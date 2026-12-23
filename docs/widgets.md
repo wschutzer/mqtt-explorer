@@ -238,6 +238,11 @@ such as a smart plug's kWh.
 * **Use bars**: bars of the use per day or per month under the counter (make the card 3 rows
   tall). Click them to switch.
 
+**The bar-chart button** in the meter's top right corner opens its use in a window of its own:
+the last 31 days or 13 months as large bars (**Per day** / **Per month**), with today's or this
+month's use so far, the average and the total. Hover over a bar to read it. It works whatever the
+card's size, also without use bars on the card.
+
 **Readings are kept in the history database.** Every energy meter on a dashboard (with a plain
 topic, not a wildcard) is recorded by itself: at most one reading every 5 minutes, kept 400 days.
 They are listed in the History tab with a ⚡, where **Use per day** and **Use per month** show the

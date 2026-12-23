@@ -505,6 +505,49 @@ pub struct Point {
     pub max: f64,
 }
 
+/// How the History tab draws a series (kept per series in the settings).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[serde(default)]
+pub struct PlotStyle {
+    pub kind: PlotKind,
+    /// Logarithmic value axis (light, sound, particle counts …).
+    pub log: bool,
+    /// The value axis starts at zero (linear scale).
+    pub zero: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum PlotKind {
+    #[default]
+    Line,
+    Steps,
+    Points,
+    Bars,
+    Area,
+}
+
+impl PlotKind {
+    pub const ALL: [PlotKind; 5] = [PlotKind::Line, PlotKind::Steps, PlotKind::Points, PlotKind::Bars, PlotKind::Area];
+    pub fn label(self) -> &'static str {
+        match self {
+            PlotKind::Line => "Line",
+            PlotKind::Steps => "Steps",
+            PlotKind::Points => "Points",
+            PlotKind::Bars => "Bars",
+            PlotKind::Area => "Area",
+        }
+    }
+}
+
+/// The settings key of a series' plot style ("topic", "topic#field", "topic › path").
+pub fn style_key(series: &str, field: Option<&str>) -> String {
+    match field {
+        Some(f) => format!("{series} \u{203a} {f}"),
+        None => series.to_string(),
+    }
+}
+
 /// Samples of a topic between two times, for a chart and its table.
 #[derive(Clone, Debug, Default)]
 pub struct Series {

@@ -39,7 +39,7 @@ The buttons at the top:
 
 * **Use topic in Publish** puts the topic in the publish bar.
 * **Copy topic**, **Copy payload** copy to the clipboard.
-* **Add to dashboard ▸** creates a widget for this topic and opens its settings.
+* **Add to dashboard ⏵** creates a widget for this topic and opens its settings.
 * **Record history** saves this topic's values to the history database (see [History](history.md)).
   When a recording filter already covers the topic, the button says **● Recorded** instead.
 * **Show history** opens the topic in the History tab.

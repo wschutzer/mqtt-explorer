@@ -59,7 +59,7 @@ don't appear in the Explorer unless one of your subscriptions covers them.
    `home/kitchen/temperature`, and **min**/**max** to a sensible range.
 4. Click **OK**, then **Done** to leave edit mode.
 
-A quicker way: select a topic in the Explorer and use **Add to dashboard ▸**.
+A quicker way: select a topic in the Explorer and use **Add to dashboard ⏵**.
 
 On an empty dashboard, **Add example widgets** builds a demo on `demo/…` topics that you can play
 with by publishing to them (from the Explorer's publish bar, for example `demo/temperature` with

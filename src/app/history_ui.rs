@@ -6,6 +6,7 @@
 use super::*;
 use crate::history::{self, Pending, Point, Series, TopicInfo};
 use crate::jsonview::JsonDoc;
+use crate::dashboard::round_step as nice_step;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -661,11 +662,37 @@ impl App {
             (Some(lo), Some(avg), Some(hi)) => format!("{} values   min {}   mean {}   max {}", s.count, fmt_num(lo, -1), fmt_num((avg * 1000.0).round() / 1000.0, -1), fmt_num(hi, -1)),
             _ => format!("{} values", s.count),
         };
-        ui.label(stats);
+        // How to plot it, kept per series.
+        let key = history::style_key(&h.topic, field.as_deref());
+        let mut style = self.cfg.plot_styles.get(&key).copied().unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label(stats);
+            if s.numeric > 0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = format!("Plot: {}{} \u{23f7}", style.kind.label(), if style.log { ", log" } else { "" });
+                    ui.menu_button(label, |ui| {
+                        for k in history::PlotKind::ALL {
+                            ui.radio_value(&mut style.kind, k, k.label());
+                        }
+                        ui.separator();
+                        ui.checkbox(&mut style.log, "Logarithmic scale").on_hover_text("Each step of the scale is ten times the one below: for values that span several orders of magnitude, like light (lux). Values of zero or less aren't shown.");
+                        ui.add_enabled(!style.log, egui::Checkbox::new(&mut style.zero, "Start at zero")).on_hover_text("Show the value axis from zero, not just the range of the values");
+                    });
+                });
+            }
+        });
+        if style != self.cfg.plot_styles.get(&key).copied().unwrap_or_default() {
+            if style == history::PlotStyle::default() {
+                self.cfg.plot_styles.remove(&key);
+            } else {
+                self.cfg.plot_styles.insert(key, style);
+            }
+            self.dirty = true;
+        }
         if s.numeric > 0 {
             let h_chart = (ui.available_height() * 0.5).clamp(120.0, 420.0);
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h_chart), Sense::hover());
-            draw_chart(ui, rect, &resp, s);
+            draw_chart(ui, rect, &resp, s, style);
             ui.add_space(6.0);
         }
         // The value picked in the table, in the record viewer (resizable).
@@ -832,7 +859,7 @@ fn record_options(ui: &mut egui::Ui, i: usize, r: &mut RecordCfg, seen: &[String
             r.fields.push(String::new());
         }
         if !seen.is_empty() {
-            ui.menu_button("Pick from the last message \u{25be}", |ui| {
+            ui.menu_button("Pick from the last message \u{23f7}", |ui| {
                 ui.set_max_height(320.0);
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for p in seen {
@@ -901,68 +928,13 @@ fn use_bars(ui: &mut egui::Ui, h: &mut HistUi, t: f64) {
     ui.label(RichText::new("Worked out from the first and last reading of each day; a counter that was reset counts from its new value.").weak().small());
     let h_chart = (ui.available_height() - 10.0).clamp(140.0, 460.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h_chart), Sense::hover());
-    let vis = ui.visuals();
-    let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, vis.extreme_bg_color);
-    let font = FontId::proportional(10.5);
-    let weak = vis.weak_text_color();
-    let accent = vis.hyperlink_color;
-    let hi = data.iter().map(|d| d.1).fold(0.0f64, f64::max).max(1e-9);
-    let step = nice_step(hi, 4.0);
-    let top = (hi / step).ceil() * step;
-    let label_w = p.layout_no_wrap(fmt_num(top, -1), font.clone(), weak).size().x + 10.0;
-    let plot = Rect::from_min_max(rect.min + vec2(label_w, 10.0), rect.max - vec2(8.0, 22.0));
-    if plot.width() < 40.0 || plot.height() < 30.0 || data.is_empty() {
-        return;
-    }
-    let y_of = |v: f64| plot.bottom() - (v / top) as f32 * plot.height();
-    let grid = Stroke::new(1.0_f32, vis.faint_bg_color.gamma_multiply(1.6));
-    let mut v = 0.0;
-    while v <= top + step * 0.01 {
-        p.line_segment([pos2(plot.left(), y_of(v)), pos2(plot.right(), y_of(v))], grid);
-        p.text(pos2(plot.left() - 6.0, y_of(v)), Align2::RIGHT_CENTER, fmt_num((v / step).round() * step, -1), font.clone(), weak);
-        v += step;
-    }
-    let slot = plot.width() / data.len() as f32;
-    let every = ((40.0 / slot).ceil() as usize).max(1);
-    let hover = resp.hover_pos();
-    for (i, (k, v)) in data.iter().enumerate() {
-        let x0 = plot.left() + i as f32 * slot;
-        let bar = Rect::from_min_max(pos2(x0 + slot * 0.15, y_of(*v)), pos2(x0 + slot * 0.85, plot.bottom()));
-        let hot = hover.is_some_and(|m| m.x >= x0 && m.x < x0 + slot && plot.expand(4.0).contains(m));
-        let fill = if *k == cur { accent.gamma_multiply(0.55) } else { accent };
-        p.rect_filled(bar, 2.0, if hot { vis.strong_text_color() } else { fill });
-        if i % every == 0 || i + 1 == data.len() {
-            let label = if months { month_label(k) } else { k.get(8..).unwrap_or(k).trim_start_matches('0').to_string() };
-            p.text(pos2(x0 + slot * 0.5, plot.bottom() + 3.0), Align2::CENTER_TOP, label, font.clone(), weak);
-        }
-        if hot {
-            let text = format!("{}  {}{}", k, fmt_num(round3(*v), -1), if *k == cur { " (so far)" } else { "" });
-            let g = p.layout_no_wrap(text, font.clone(), vis.strong_text_color());
-            let mut at = pos2(x0 + slot * 0.5 - g.size().x / 2.0, plot.top());
-            at.x = at.x.clamp(plot.left(), plot.right() - g.size().x);
-            let bg = Rect::from_min_size(at - vec2(4.0, 2.0), g.size() + vec2(8.0, 4.0));
-            p.rect_filled(bg, 3.0, vis.window_fill.gamma_multiply(0.95));
-            p.galley(at, g, vis.strong_text_color());
-        }
-    }
+    dashboard::use_plot(ui, rect, &resp, &data, months, &cur, "");
 }
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-/// "2026-12" -> "Dec" (with the year for January).
-fn month_label(k: &str) -> String {
-    const NAMES: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let m: usize = k.get(5..7).and_then(|m| m.parse().ok()).unwrap_or(1);
-    let name = NAMES[(m.clamp(1, 12)) - 1];
-    if m == 1 {
-        format!("{name} {}", k.get(2..4).unwrap_or(""))
-    } else {
-        name.to_string()
-    }
-}
 
 fn record_summary(r: &RecordCfg) -> String {
     let mut s = if r.keep_days == 0 { "kept forever".to_string() } else { format!("kept {} days", r.keep_days) };
@@ -1004,34 +976,86 @@ fn download_dir() -> std::path::PathBuf {
 }
 
 /// Round step of about `span / n`.
-fn nice_step(span: f64, n: f64) -> f64 {
-    let raw = (span / n).max(1e-12);
-    let mag = 10f64.powf(raw.log10().floor());
-    let f = raw / mag;
-    mag * if f < 1.5 { 1.0 } else if f < 3.0 { 2.0 } else if f < 7.0 { 5.0 } else { 10.0 }
+
+/// Value-axis ticks on a log scale: decades, with 2 and 5 (or more) in
+/// between when there are few decades. In log10 units.
+fn log_ticks(lo: f64, hi: f64) -> Vec<f64> {
+    let (d0, d1) = (lo.floor() as i32, hi.ceil() as i32);
+    let decades = (d1 - d0).max(1);
+    let mults: &[f64] = if decades <= 1 { &[1.0, 2.0, 3.0, 5.0, 7.0] } else if decades <= 3 { &[1.0, 2.0, 5.0] } else { &[1.0] };
+    let every = ((decades as f64 / 6.0).ceil() as i32).max(1);
+    let mut out = Vec::new();
+    for d in d0..=d1 {
+        if (d - d0) % every != 0 {
+            continue;
+        }
+        for m in mults {
+            let t = d as f64 + m.log10();
+            if t >= lo - 1e-9 && t <= hi + 1e-9 {
+                out.push(t);
+            }
+        }
+    }
+    out
 }
 
-/// Mean line over a band from min to max, with axes and a hover read-out.
-fn draw_chart(ui: &egui::Ui, rect: Rect, resp: &egui::Response, s: &Series) {
+/// A series with axes and a hover read-out, drawn the chosen way: a line
+/// (over a band from min to max when values are averaged), steps, points,
+/// bars or an area, on a linear or logarithmic scale.
+fn draw_chart(ui: &egui::Ui, rect: Rect, resp: &egui::Response, s: &Series, style: history::PlotStyle) {
+    use history::PlotKind;
     let vis = ui.visuals();
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 4.0, vis.extreme_bg_color);
     let weak = vis.weak_text_color();
     let font = FontId::proportional(10.5);
     let accent = vis.hyperlink_color;
-    let (mut lo, mut hi) = s.points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), q| (a.min(q.min), b.max(q.max)));
+    let log = style.log;
+    // Values as drawn: log10 on a log scale (nothing for values <= 0).
+    let tv = |v: f64| -> Option<f64> {
+        if !v.is_finite() {
+            None
+        } else if log {
+            (v > 0.0).then(|| v.log10())
+        } else {
+            Some(v)
+        }
+    };
+    let (mut lo, mut hi) = s.points.iter().flat_map(|q| [tv(q.min), tv(q.avg), tv(q.max)]).flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
     if !lo.is_finite() {
+        let msg = if log { "Nothing above zero to show on a logarithmic scale" } else { "Nothing to plot" };
+        p.text(rect.center(), Align2::CENTER_CENTER, msg, font, weak);
         return;
     }
     if hi - lo < 1e-9 {
-        lo -= 1.0;
-        hi += 1.0;
+        let d = if log { 0.5 } else { 1.0 };
+        lo -= d;
+        hi += d;
     }
     let pad = (hi - lo) * 0.06;
-    let (lo, hi) = (lo - pad, hi + pad);
-    let step = nice_step(hi - lo, 5.0);
-    // Room for the y labels.
-    let label_w = [lo, hi].iter().map(|v| p.layout_no_wrap(fmt_num((v / step).round() * step, -1), font.clone(), weak).size().x).fold(0.0f32, f32::max) + 10.0;
+    let (mut lo, mut hi) = (lo - pad, hi + pad);
+    if style.zero && !log {
+        if lo > 0.0 {
+            lo = 0.0;
+        }
+        if hi < 0.0 {
+            hi = 0.0;
+        }
+    }
+    // Ticks (in drawn units) and their labels.
+    let ticks: Vec<(f64, String)> = if log {
+        log_ticks(lo, hi).into_iter().map(|t| (t, fmt_num(10f64.powf(t), -1))).collect()
+    } else {
+        let step = nice_step(hi - lo, 5.0);
+        let mut v = (lo / step).ceil() * step;
+        let mut out = Vec::new();
+        while v <= hi {
+            out.push((v, fmt_num((v / step).round() * step, -1)));
+            v += step;
+        }
+        out
+    };
+    let label_w = ticks.iter().map(|(_, l)| p.layout_no_wrap(l.clone(), font.clone(), weak).size().x).fold(0.0f32, f32::max) + 10.0;
     let plot = Rect::from_min_max(rect.min + vec2(label_w, 8.0), rect.max - vec2(10.0, 20.0));
     if plot.width() < 40.0 || plot.height() < 30.0 {
         return;
@@ -1039,12 +1063,10 @@ fn draw_chart(ui: &egui::Ui, rect: Rect, resp: &egui::Response, s: &Series) {
     let x_of = |t: f64| plot.left() + ((t - s.from) / (s.to - s.from).max(1e-9)) as f32 * plot.width();
     let y_of = |v: f64| plot.bottom() - ((v - lo) / (hi - lo)) as f32 * plot.height();
     let grid = Stroke::new(1.0_f32, vis.faint_bg_color.gamma_multiply(1.6));
-    let mut v = (lo / step).ceil() * step;
-    while v <= hi {
-        let y = y_of(v);
+    for (v, label) in &ticks {
+        let y = y_of(*v);
         p.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], grid);
-        p.text(pos2(plot.left() - 6.0, y), Align2::RIGHT_CENTER, fmt_num((v / step).round() * step, -1), font.clone(), weak);
-        v += step;
+        p.text(pos2(plot.left() - 6.0, y), Align2::RIGHT_CENTER, label, font.clone(), weak);
     }
     // Time ticks on round hours/days.
     let span = s.to - s.from;
@@ -1062,20 +1084,82 @@ fn draw_chart(ui: &egui::Ui, rect: Rect, resp: &egui::Response, s: &Series) {
         p.text(pos2(x, plot.bottom() + 3.0), Align2::CENTER_TOP, fmt_local(t, fmt), font.clone(), weak);
         t += tick;
     }
-    // Band and mean.
-    if s.bucketed {
+    // Where bars and areas start from: zero, or the bottom when zero isn't shown.
+    let base_y = if log { plot.bottom() } else { y_of(0f64.clamp(lo, hi)) };
+    // The band from min to max of averaged values.
+    if s.bucketed && style.kind != PlotKind::Bars {
         let band = accent.gamma_multiply(0.35);
         let w = (plot.width() / s.points.len().max(1) as f32).max(1.0);
         for q in &s.points {
-            let x = x_of(q.t);
-            p.line_segment([pos2(x, y_of(q.min)), pos2(x, y_of(q.max))], Stroke::new(w, band));
+            if let (Some(a), Some(b)) = (tv(q.min).or(tv(q.avg)), tv(q.max)) {
+                let x = x_of(q.t);
+                p.line_segment([pos2(x, y_of(a)), pos2(x, y_of(b))], Stroke::new(w, band));
+            }
         }
     }
-    let line: Vec<egui::Pos2> = s.points.iter().map(|q| pos2(x_of(q.t), y_of(q.avg))).collect();
-    p.add(egui::Shape::line(line.clone(), Stroke::new(1.8_f32, accent)));
-    if line.len() <= 80 {
-        for q in &line {
-            p.circle_filled(*q, 2.5, accent);
+    // The points as drawn; None breaks the line (log scale, value <= 0).
+    let pts: Vec<Option<egui::Pos2>> = s.points.iter().map(|q| tv(q.avg).map(|v| pos2(x_of(q.t), y_of(v)))).collect();
+    let runs: Vec<Vec<egui::Pos2>> = pts.split(|q| q.is_none()).map(|r| r.iter().flatten().copied().collect::<Vec<_>>()).filter(|r: &Vec<egui::Pos2>| !r.is_empty()).collect();
+    let line = Stroke::new(1.8_f32, accent);
+    let shown = pts.iter().flatten().count();
+    match style.kind {
+        PlotKind::Line => {
+            for r in &runs {
+                p.add(egui::Shape::line(r.clone(), line));
+            }
+            if shown <= 80 {
+                for q in pts.iter().flatten() {
+                    p.circle_filled(*q, 2.5, accent);
+                }
+            }
+        }
+        PlotKind::Steps => {
+            // Each value holds until the next one.
+            for r in &runs {
+                let mut st = Vec::with_capacity(r.len() * 2);
+                for (i, q) in r.iter().enumerate() {
+                    if i > 0 {
+                        st.push(pos2(q.x, r[i - 1].y));
+                    }
+                    st.push(*q);
+                }
+                if let Some(last) = r.last() {
+                    if s.to >= now() - 1.0 {
+                        st.push(pos2(x_of(s.to).max(last.x), last.y));
+                    }
+                }
+                p.add(egui::Shape::line(st, line));
+            }
+        }
+        PlotKind::Points => {
+            let r = if shown > 400 { 1.5 } else { 2.5 };
+            for q in pts.iter().flatten() {
+                p.circle_filled(*q, r, accent);
+            }
+        }
+        PlotKind::Bars => {
+            let w = (plot.width() / s.points.len().max(1) as f32 * 0.75).clamp(1.0, 40.0);
+            for q in pts.iter().flatten() {
+                let bar = Rect::from_min_max(pos2(q.x - w / 2.0, q.y.min(base_y)), pos2(q.x + w / 2.0, q.y.max(base_y)));
+                p.rect_filled(bar, 1.0, accent.gamma_multiply(0.85));
+            }
+        }
+        PlotKind::Area => {
+            let fill = accent.gamma_multiply(0.3);
+            for r in &runs {
+                let mut mesh = egui::Mesh::default();
+                for (i, q) in r.iter().enumerate() {
+                    mesh.colored_vertex(*q, fill);
+                    mesh.colored_vertex(pos2(q.x, base_y), fill);
+                    if i > 0 {
+                        let k = (i * 2) as u32;
+                        mesh.add_triangle(k - 2, k - 1, k);
+                        mesh.add_triangle(k - 1, k, k + 1);
+                    }
+                }
+                p.add(mesh);
+                p.add(egui::Shape::line(r.clone(), line));
+            }
         }
     }
     // Hover: the nearest point.
@@ -1084,7 +1168,9 @@ fn draw_chart(ui: &egui::Ui, rect: Rect, resp: &egui::Response, s: &Series) {
         if let Some(q) = near {
             let x = x_of(q.t);
             p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0_f32, weak));
-            p.circle_filled(pos2(x, y_of(q.avg)), 4.0, accent);
+            if let Some(v) = tv(q.avg) {
+                p.circle_filled(pos2(x, y_of(v)), 4.0, accent);
+            }
             let text = point_text(q, s.bucketed);
             let g = p.layout_no_wrap(text, font.clone(), vis.strong_text_color());
             let mut at = pos2(x + 8.0, plot.top() + 4.0);
@@ -1104,5 +1190,55 @@ fn point_text(q: &Point, bucketed: bool) -> String {
         format!("{when}\nmean {}   ({} \u{2026} {})", fmt_num((q.avg * 1000.0).round() / 1000.0, -1), fmt_num(q.min, -1), fmt_num(q.max, -1))
     } else {
         format!("{when}\n{}", fmt_num(q.avg, -1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_scale_ticks() {
+        // 1 lux to 10 000 lux: four decades, one tick each.
+        let t: Vec<f64> = log_ticks(0.0, 4.0).iter().map(|t| 10f64.powf(*t).round()).collect();
+        assert_eq!(t, [1.0, 10.0, 100.0, 1000.0, 10000.0]);
+        // Within one decade: 1, 2, 3, 5, 7 times.
+        let t: Vec<f64> = log_ticks(1.0, 1.99).iter().map(|t| 10f64.powf(*t).round()).collect();
+        assert_eq!(t, [10.0, 20.0, 30.0, 50.0, 70.0]);
+        // Many decades: not every one.
+        assert!(log_ticks(-6.0, 12.0).len() <= 10);
+    }
+
+    #[test]
+    fn every_style_draws() {
+        let mut s = Series { topic: "t".into(), from: 0.0, to: 100.0, count: 6, numeric: 6, ..Default::default() };
+        for (i, v) in [0.0, 5.0, 50.0, 500.0, -2.0, 20000.0].into_iter().enumerate() {
+            s.points.push(Point { t: i as f64 * 20.0, min: v, avg: v, max: v });
+        }
+        let ctx = egui::Context::default();
+        for kind in history::PlotKind::ALL {
+            for log in [false, true] {
+                for zero in [false, true] {
+                    for bucketed in [false, true] {
+                        s.bucketed = bucketed;
+                        let style = history::PlotStyle { kind, log, zero };
+                        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                let (rect, resp) = ui.allocate_exact_size(vec2(500.0, 250.0), Sense::hover());
+                                draw_chart(ui, rect, &resp, &s, style);
+                            });
+                        });
+                    }
+                }
+            }
+        }
+        // Nothing above zero on a log scale: a note instead of a chart.
+        let neg = Series { points: vec![Point { t: 1.0, min: -1.0, avg: -1.0, max: -1.0 }], from: 0.0, to: 2.0, ..Default::default() };
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(300.0, 200.0), Sense::hover());
+                draw_chart(ui, rect, &resp, &neg, history::PlotStyle { log: true, ..Default::default() });
+            });
+        });
     }
 }

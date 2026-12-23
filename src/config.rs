@@ -42,6 +42,8 @@ pub struct Config {
     pub rules: Vec<crate::rules::Rule>,
     /// Topics recorded to the history database (History tab).
     pub records: Vec<crate::history::RecordCfg>,
+    /// How the History tab plots each series (only those changed).
+    pub plot_styles: BTreeMap<String, crate::history::PlotStyle>,
 }
 
 impl Default for Config {
@@ -71,6 +73,7 @@ impl Default for Config {
             on_connect_retain: false,
             rules: Vec::new(),
             records: Vec::new(),
+            plot_styles: BTreeMap::new(),
         }
     }
 }

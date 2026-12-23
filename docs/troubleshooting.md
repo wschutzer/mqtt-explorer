@@ -66,7 +66,7 @@ wasn't found). Commands run with `sh` without your terminal's settings: use full
 Retained messages aren't recorded, so a topic that only ever sends one retained message never
 appears: record a topic that sends regularly.
 
-**A field series is missing.** Check the path: **Pick from the last message ▾** lists the fields
+**A field series is missing.** Check the path: **Pick from the last message ⏷** lists the fields
 of the newest message. Each field only appears once a message containing it has arrived.
 
 **The database is getting big.** Lower **Keep** or raise **Save at most one value every** on busy

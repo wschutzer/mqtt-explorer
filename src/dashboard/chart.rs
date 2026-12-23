@@ -670,6 +670,136 @@ pub fn merge_days(st: &mut WState, db: BTreeMap<String, (f64, f64)>) {
 }
 
 /// Bars below the meter; a click switches between days and months.
+/// A "nice" step (1, 2 or 5 times a power of ten) to cut `span` in about `n`.
+pub fn round_step(span: f64, n: f64) -> f64 {
+    let raw = (span / n).max(1e-12);
+    let mag = 10f64.powf(raw.log10().floor());
+    let f = raw / mag;
+    mag * if f < 1.5 { 1.0 } else if f < 3.0 { 2.0 } else if f < 7.0 { 5.0 } else { 10.0 }
+}
+
+/// "2026-12" -> "Dec" (with the year for January).
+pub fn month_label(k: &str) -> String {
+    const NAMES: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let m: usize = k.get(5..7).and_then(|m| m.parse().ok()).unwrap_or(1);
+    let name = NAMES[(m.clamp(1, 12)) - 1];
+    if m == 1 {
+        format!("{name} {}", k.get(2..4).unwrap_or(""))
+    } else {
+        name.to_string()
+    }
+}
+
+/// Use per day or month as bars with a value axis and a read-out on hover
+/// (History tab, energy meter pop-up). `cur` is today's day or month: drawn
+/// lighter, "so far".
+pub fn use_plot(ui: &egui::Ui, rect: Rect, resp: &egui::Response, data: &[(String, f64)], months: bool, cur: &str, unit: &str) {
+    let vis = ui.visuals();
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 4.0, vis.extreme_bg_color);
+    let font = FontId::proportional(10.5);
+    let weak = vis.weak_text_color();
+    let accent = vis.hyperlink_color;
+    let hi = data.iter().map(|d| d.1).fold(0.0f64, f64::max).max(1e-9);
+    let step = round_step(hi, 4.0);
+    let top = (hi / step).ceil() * step;
+    let label_w = p.layout_no_wrap(fmt_num(top, -1), font.clone(), weak).size().x + 10.0;
+    let plot = Rect::from_min_max(rect.min + vec2(label_w, 10.0), rect.max - vec2(8.0, 22.0));
+    if plot.width() < 40.0 || plot.height() < 30.0 || data.is_empty() {
+        return;
+    }
+    let y_of = |v: f64| plot.bottom() - (v / top) as f32 * plot.height();
+    let grid = Stroke::new(1.0_f32, vis.faint_bg_color.gamma_multiply(1.6));
+    let mut v = 0.0;
+    while v <= top + step * 0.01 {
+        p.line_segment([pos2(plot.left(), y_of(v)), pos2(plot.right(), y_of(v))], grid);
+        p.text(pos2(plot.left() - 6.0, y_of(v)), Align2::RIGHT_CENTER, fmt_num((v / step).round() * step, -1), font.clone(), weak);
+        v += step;
+    }
+    let slot = plot.width() / data.len() as f32;
+    let every = ((40.0 / slot).ceil() as usize).max(1);
+    let hover = resp.hover_pos();
+    let unit = if unit.trim().is_empty() { String::new() } else { format!(" {}", unit.trim()) };
+    for (i, (k, v)) in data.iter().enumerate() {
+        let x0 = plot.left() + i as f32 * slot;
+        let bar = Rect::from_min_max(pos2(x0 + slot * 0.15, y_of(*v)), pos2(x0 + slot * 0.85, plot.bottom()));
+        let hot = hover.is_some_and(|m| m.x >= x0 && m.x < x0 + slot && plot.expand(4.0).contains(m));
+        let fill = if k == cur { accent.gamma_multiply(0.55) } else { accent };
+        p.rect_filled(bar, 2.0, if hot { vis.strong_text_color() } else { fill });
+        if i % every == 0 || i + 1 == data.len() {
+            let label = if months { month_label(k) } else { k.get(8..).unwrap_or(k).trim_start_matches('0').to_string() };
+            p.text(pos2(x0 + slot * 0.5, plot.bottom() + 3.0), Align2::CENTER_TOP, label, font.clone(), weak);
+        }
+        if hot {
+            let text = format!("{}  {}{unit}{}", k, fmt_num((*v * 1000.0).round() / 1000.0, -1), if k == cur { " (so far)" } else { "" });
+            let g = p.layout_no_wrap(text, font.clone(), vis.strong_text_color());
+            let mut at = pos2(x0 + slot * 0.5 - g.size().x / 2.0, plot.top());
+            at.x = at.x.clamp(plot.left(), (plot.right() - g.size().x).max(plot.left()));
+            let bg = Rect::from_min_size(at - vec2(4.0, 2.0), g.size() + vec2(8.0, 4.0));
+            p.rect_filled(bg, 3.0, vis.window_fill.gamma_multiply(0.95));
+            p.galley(at, g, vis.strong_text_color());
+        }
+    }
+}
+
+/// The energy meter's button for its use pop-up: three little bars.
+pub(super) fn use_icon(ui: &egui::Ui, r: Rect, hot: bool) {
+    let p = ui.painter_at(r);
+    let vis = ui.visuals();
+    p.rect_filled(r.shrink(1.0), 3.0, vis.window_fill.gamma_multiply(if hot { 0.95 } else { 0.7 }));
+    let c = if hot { vis.hyperlink_color } else { vis.weak_text_color() };
+    let base = r.bottom() - 4.0;
+    for (i, h) in [5.0, 10.0, 7.0].into_iter().enumerate() {
+        let x = r.left() + 5.0 + i as f32 * 4.5;
+        p.rect_filled(Rect::from_min_max(pos2(x, base - h), pos2(x + 3.0, base)), 0.5, c);
+    }
+}
+
+/// The energy meter's use per day or month, larger, in a window of its own.
+pub(super) fn energy_popup(ctx: &egui::Context, cfg: &WidgetCfg, st: &mut WState, now: f64) {
+    let mut open = true;
+    let title = if cfg.title.trim().is_empty() { "Energy use".to_string() } else { format!("{} \u{2013} use", cfg.title.trim()) };
+    let mut months = st.energy_popup_months;
+    let days = &st.energy_days;
+    crate::popwin::Win::new(("energy-use", cfg.id), title).size(640.0, 400.0).fixed_height().open(&mut open).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut months, false, "Per day");
+            ui.selectable_value(&mut months, true, "Per month");
+        });
+        let mut data = if months { monthly_use(days) } else { daily_use(days) };
+        let keep = if months { 13 } else { 31 };
+        data.drain(..data.len().saturating_sub(keep));
+        let cur = if months { day_key(now)[..7].to_string() } else { day_key(now) };
+        let unit = cfg.unit.trim();
+        let dec = cfg.decimals.clamp(0, 3);
+        let total: f64 = data.iter().map(|d| d.1).sum();
+        let now_v = data.iter().find(|d| d.0 == cur).map_or(0.0, |d| d.1);
+        let n = data.iter().filter(|d| d.0 != cur).count();
+        ui.label(format!(
+            "{} so far {} {unit}   \u{b7}   average {} {unit} per {}   \u{b7}   total shown {} {unit}",
+            if months { "This month" } else { "Today" },
+            fmt_num(now_v, dec),
+            if n > 0 { fmt_num((total - now_v) / n as f64, dec) } else { "\u{2013}".into() },
+            if months { "month" } else { "day" },
+            fmt_num(total, dec)
+        ));
+        if data.is_empty() {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new("Collecting readings: the first bar shows after the meter's first day.").weak()));
+            return;
+        }
+        let h = (ui.available_height() - 24.0).max(140.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+        use_plot(ui, rect, &resp, &data, months, &cur, unit);
+        let source = if super::meter_series(cfg).is_some() { "the history database" } else { "the meter's own readings file" };
+        ui.label(RichText::new(format!("From the first and last reading of each day, kept in {source}. The lighter bar is still counting.")).weak().small());
+    });
+    st.energy_popup_months = months;
+    if !open {
+        st.energy_popup = false;
+    }
+}
+
 pub(super) fn energy_bars(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, rect: Rect, accent: Color32) {
     let resp = ui.interact(rect, Id::new(("ebars", cfg.id)), Sense::click());
     let months = st.energy_months.unwrap_or(cfg.energy_bars == "months");
@@ -845,5 +975,32 @@ mod tests {
         assert_eq!(d[2].1, 2.5);
         let m = monthly_use(&days);
         assert_eq!(m, vec![("2026-11".to_string(), 10.0), ("2026-12".to_string(), 8.5)]);
+    }
+}
+
+#[cfg(test)]
+mod use_tests {
+    use super::*;
+
+    #[test]
+    fn energy_popup_and_bars_draw() {
+        let mut c = WidgetCfg::new(Kind::Energy, 1);
+        c.unit = "kWh".into();
+        let mut st = WState::default();
+        for (i, d) in ["2026-12-20", "2026-12-21", "2026-12-22"].iter().enumerate() {
+            st.energy_days.insert(d.to_string(), (100.0 + i as f64 * 3.0, 102.5 + i as f64 * 3.0));
+        }
+        st.energy_popup = true;
+        let ctx = egui::Context::default();
+        for months in [false, true, false] {
+            st.energy_popup_months = months;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |_| {});
+                energy_popup(ctx, &c, &mut st, 1_766_400_000.0);
+            });
+        }
+        assert!(st.energy_popup);
+        assert_eq!(month_label("2027-01"), "Jan 27");
+        assert_eq!(round_step(10.0, 4.0), 2.0);
     }
 }

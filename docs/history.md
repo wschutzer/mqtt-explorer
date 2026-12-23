@@ -21,7 +21,7 @@ its options with the small text under it:
 * **JSON fields**: which values of a JSON message to keep. Without any, the whole message is
   saved. With one or more, each field is saved as a series of its own, so a power plug's
   `{"power": 52.1, "voltage": 229.8, "today": 0.84}` can become three series: power, voltage and
-  today. Type a path (`power`, `sensor.values[0]`) or press **Pick from the last message ▾**,
+  today. Type a path (`power`, `sensor.values[0]`) or press **Pick from the last message ⏷**,
   which lists the fields of the newest message of the topic for you to tick.
 * **Keep** so many days (30 by default; 0 keeps everything).
 * **Save at most one value every** N seconds, for chatty sensors. A plug that reports every
@@ -49,7 +49,8 @@ views:
 
 * **Values**: a chart over the last hour, 6 or 24 hours, 7 or 30 days, or a year. Over long
   spans the line is the mean, with a band from the minimum to the maximum. Hover over the chart to
-  read a point. Above the chart: the number of values, the minimum, mean and maximum.
+  read a point. Above the chart: the number of values, the minimum, mean and maximum, and the
+  **Plot** menu (see below).
 * **Use per day** and **Use per month**: for counters that only go up (energy, water, gas,
   rain), how much each day (the last 31) or month (the last 13) added, as bars, with today's or
   this month's figure so far and the average. Each day counts from its first reading to the first
@@ -57,6 +58,23 @@ views:
   from its new value. Energy meters open in this view.
 
 The view refreshes every 15 seconds while it shows "now".
+
+### Plot styles and the logarithmic scale
+
+The **Plot ⏷** menu, to the right of the figures above the chart, chooses how the values are drawn:
+
+* **Line** (the default), **Steps** (each value holds until the next: for set-points, switches and
+  counts), **Points** (each value alone: for irregular readings), **Bars** (from zero) or **Area**
+  (a line with the area under it filled).
+* **Logarithmic scale**: each step up the scale is ten times the one below, so 1, 10, 100 and
+  1000 are evenly spaced. It suits values that span several orders of magnitude, such as light:
+  a lux sensor reads about 1 at dusk, 500 indoors and 50 000 in sunshine, and on a plain scale
+  everything but the sunny hours is a flat line at the bottom. Values of zero or less have no
+  place on a log scale and are left out (a line breaks there).
+* **Start at zero**: the value axis starts at zero instead of just below the smallest value, so
+  changes look as big as they are (plain scale only).
+
+The choice is kept for each series, and for each plotted field, in the settings.
 
 ### The values table
 

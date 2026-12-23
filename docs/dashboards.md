@@ -24,7 +24,7 @@ Click **Edit layout**. Then:
 * **Add widget** places a new widget in the first free space. Widgets are grouped into
   *Controls*, *Meters*, *Indicators*, *Data and media* and *Layout*. Its settings open at once.
 * **Drag** a card to move it; drag its **bottom-right corner** to resize it.
-* The buttons on a card **✏ 📋 ⧉ 🗑** edit, copy, duplicate and delete it. Double-clicking a card
+* The buttons on a card **✏ 📋 🗐 🗑** edit, copy, duplicate and delete it. Double-clicking a card
   also opens its settings.
 * **Columns** and **Row height** set the grid.
 * **Colors** gives the dashboard a color scheme (Ocean, Forest, Sunset, Graphite, Neon, High
@@ -38,7 +38,7 @@ Click a card to select it; **Ctrl+click** adds or removes more. With a selection
 * **Paste** (Ctrl+V) adds the copied widgets to the dashboard shown, in the same arrangement, at
   the first place they fit. The clipboard holds them as JSON, so you can paste them into another
   dashboard, or into the program on another computer.
-* **Move to ▸** moves them to another dashboard.
+* **Move to ⏵** moves them to another dashboard.
 * **Group** ties them together: grouped widgets are selected and moved as one, show a frame with
   the group's name, and scripts reach them all at once as `widgets.<group>` (for example
   `widgets.group1.visible = false`).

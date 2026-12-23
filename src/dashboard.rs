@@ -19,7 +19,7 @@ mod native;
 mod video;
 pub use video::{sweep as video_sweep, without_secrets};
 pub use manage::save_snapshot;
-pub use chart::{clear as clear_history, daily_use, db_fill, db_request, merge_days as merge_energy_days, monthly_use, retire_file as retire_energy_file, DB_POINTS, ensure_loaded as ensure_history, save_dirty as save_history};
+pub use chart::{clear as clear_history, daily_use, round_step, use_plot, db_fill, db_request, merge_days as merge_energy_days, monthly_use, retire_file as retire_energy_file, DB_POINTS, ensure_loaded as ensure_history, save_dirty as save_history};
 mod inputs;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
@@ -1057,6 +1057,9 @@ pub struct WState {
     /// Energy: first and last reading of each day; bars showing months.
     pub energy_days: std::collections::BTreeMap<String, (f64, f64)>,
     energy_months: Option<bool>,
+    /// Energy: the use pop-up is open (showing months?).
+    energy_popup: bool,
+    energy_popup_months: bool,
     log: VecDeque<String>,
     color: [u8; 3],
     color_pending: bool,
@@ -1887,7 +1890,7 @@ fn selection_tools(ui: &mut egui::Ui, dui: &mut DashUi, dashboards: &mut [Dashbo
         out.push(DashAction::Changed);
     }
     if dashboards.len() > 1 {
-        ui.menu_button("Move to \u{25b8}", |ui| {
+        ui.menu_button("Move to \u{23f5}", |ui| {
             for i in (0..dashboards.len()).filter(|i| *i != current) {
                 if ui.button(&dashboards[i].name).clicked() {
                     let ws: Vec<WidgetCfg> = dashboards[current].widgets.iter().filter(|w| dui.selected.contains(&w.id)).cloned().collect();
@@ -2116,7 +2119,7 @@ fn grid(
                 // Small tool buttons in the top-right corner.
                 let bs = 22.0;
                 let mut x = rect.right() - 4.0 - bs;
-                for (txt, tip, kind) in [("\u{1f5d1}", "Delete", 2), ("\u{29c9}", "Duplicate", 1), ("\u{1f4cb}", "Copy (to paste here, in another dashboard or another program)", 3), ("\u{270f}", "Edit", 0)] {
+                for (txt, tip, kind) in [("\u{1f5d1}", "Delete", 2), ("\u{1f5d0}", "Duplicate", 1), ("\u{1f4cb}", "Copy (to paste here, in another dashboard or another program)", 3), ("\u{270f}", "Edit", 0)] {
                     let r = Rect::from_min_size(pos2(x, rect.top() + 4.0), vec2(bs, bs));
                     if ui.put(r, egui::Button::new(txt).small()).on_hover_text(tip).clicked() {
                         match kind {
@@ -2522,6 +2525,12 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
 
         Kind::Energy => {
             let (mut r, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            // A small bar-chart button, top right: use per day / month in a pop-up.
+            let icon = Rect::from_min_size(pos2(r.right() - 22.0, r.top()), vec2(22.0, 18.0));
+            let icon_resp = ui.interact(icon, Id::new(("energy-use", cfg.id)), Sense::click()).on_hover_text("Use per day and per month");
+            if icon_resp.clicked() {
+                st.energy_popup = !st.energy_popup;
+            }
             if !cfg.energy_bars.is_empty() && r.height() > 140.0 {
                 let bars_h = (r.height() * 0.36).clamp(56.0, 130.0);
                 let bars = Rect::from_min_max(pos2(r.left(), r.bottom() - bars_h), r.max);
@@ -2554,6 +2563,10 @@ fn body(ui: &mut egui::Ui, cfg: &WidgetCfg, st: &mut WState, out: &mut Vec<DashA
                 cfg,
                 EnergyView { value: shown, power, disc_angle: st.disc_angle, month, partial_since: partial, extras, has_extras },
             );
+            chart::use_icon(ui, icon, icon_resp.hovered() || st.energy_popup);
+            if st.energy_popup {
+                chart::energy_popup(ui.ctx(), cfg, st, now);
+            }
         }
 
         Kind::BarMeter => {
